@@ -22,12 +22,53 @@ jobs:
           mkdir -p app/src/main/res/raw
           curl -fsSL https://curl.se/ca/cacert.pem -o app/src/main/res/raw/mozilla_cacerts.pem
 
+      - name: Generate Fire OS 5 App Icon and TV Banner
+        run: |
+          python3 -m pip install --quiet pillow
+          python3 - <<'EOF'
+          import os
+          from PIL import Image, ImageDraw
+
+          out_dir = "app/src/main/res/drawable-xhdpi"
+          os.makedirs(out_dir, exist_ok=True)
+
+          src_path = next(
+              (p for p in ("assets/app_icon.png", "assets/app_icon.jpg", "assets/app_icon.jpeg", "assets/app_icon.webp") if os.path.exists(p)),
+              None,
+          )
+
+          if src_path:
+              src = Image.open(src_path).convert("RGB")
+              # Square 192x192 launcher icon
+              icon = src.resize((192, 192), Image.Resampling.LANCZOS)
+              icon.save(os.path.join(out_dir, "ic_launcher.png"), "PNG")
+
+              # Widescreen 320x180 Fire TV banner (matches corner background color seamlessly)
+              bg_color = src.getpixel((2, 2))
+              banner = Image.new("RGB", (320, 180), bg_color)
+              emblem = src.resize((180, 180), Image.Resampling.LANCZOS)
+              banner.paste(emblem, ((320 - 180) // 2, 0))
+              banner.save(os.path.join(out_dir, "ic_banner.png"), "PNG")
+              print(f"Generated ic_launcher.png and ic_banner.png from {src_path}")
+          else:
+              # Fallback dark navy + cyan icon if assets/app_icon.* is not added yet
+              for name, size in (("ic_launcher.png", (192, 192)), ("ic_banner.png", (320, 180))):
+                  w, h = size
+                  img = Image.new("RGB", (w, h), (11, 12, 22))
+                  draw = ImageDraw.Draw(img)
+                  s = int(min(w, h) * 0.52)
+                  x0, y0 = (w - s) // 2, (h - s) // 2
+                  draw.polygon([(x0, y0), (x0 + s, y0 + s // 2), (x0, y0 + s)], fill=(0, 229, 255))
+                  img.save(os.path.join(out_dir, name), "PNG")
+              print("Generated fallback ic_launcher.png and ic_banner.png")
+          EOF
+
       - name: Set up Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
 
-      - name: Build Debug APK (armeabi-v7a)
+      - name: Build Debug APK
         run: gradle assembleDebug
 
       - name: Upload APK Artifact
