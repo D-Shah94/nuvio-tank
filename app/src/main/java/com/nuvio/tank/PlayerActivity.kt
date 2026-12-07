@@ -693,7 +693,6 @@ class PlayerActivity : AppCompatActivity() {
 
         val trackSelector = DefaultTrackSelector(this).apply {
             val builder = buildUponParameters()
-                .setExceedAudioCapabilitiesIfNecessary(true)
                 .setExceedRendererCapabilitiesIfNecessary(true)
 
             if (settings.preferredAudioLang != "auto") {
