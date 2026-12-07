@@ -423,7 +423,7 @@ class PlayerActivity : AppCompatActivity() {
 
         exo.addListener(object : Player.Listener {
             override fun onTracksChanged(tracks: Tracks) {
-                if (!autoTracksApplied && tracks.groups.isNotEmpty()) {
+                if (!autoTracksApplied && tracks.groups.any { it.type == C.TRACK_TYPE_AUDIO }) {
                     autoTracksApplied = true
                     applySmartTrackSelection(exo, tracks)
                 }
@@ -433,7 +433,7 @@ class PlayerActivity : AppCompatActivity() {
             override fun onPlayerError(error: PlaybackException) {
                 val curSettings = TankStorage.getSettings(this@PlayerActivity)
                 val resumeAt = if (isLiveTv) 0L else exo.currentPosition.coerceAtLeast(seekMs)
-                if (curSettings.autoFailover && failoverAttempts < 3) {
+                if (!isLiveTv && curSettings.autoFailover && failoverAttempts < 3) {
                     val nextIdx = findNextCandidateStream(currentStreamIdx)
                     if (nextIdx != null) {
                         failoverAttempts++
