@@ -36,7 +36,7 @@ object NetworkClient {
         appContext = context.applicationContext
 
         val imageLoader = ImageLoader.Builder(appContext)
-            .callFactory { httpClient.newCall(it) }
+            .callFactory { httpClient }
             .bitmapConfig(Bitmap.Config.RGB_565)
             .allowRgb565(true)
             .memoryCache {
