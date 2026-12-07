@@ -29,7 +29,8 @@ data class EpisodeItem(
     val title: String,
     val season: Int,
     val episode: Int,
-    val overview: String = ""
+    val overview: String = "",
+    val released: String = ""
 )
 
 data class MetaDetail(
@@ -163,7 +164,8 @@ object AddonEngine {
                             title = v.optString("title", v.optString("name", "Episode $ep")),
                             season = season,
                             episode = ep,
-                            overview = v.optString("overview", v.optString("description", ""))
+                            overview = v.optString("overview", v.optString("description", "")),
+                            released = v.optString("released", v.optString("firstAired", ""))
                         )
                     )
                 }
