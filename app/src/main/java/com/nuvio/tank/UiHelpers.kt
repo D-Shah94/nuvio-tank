@@ -1,16 +1,27 @@
 package com.nuvio.tank
 
+import android.app.Dialog
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.view.Window
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
 import java.net.Inet4Address
 import java.net.NetworkInterface
+import java.util.Locale
 
 object ThemeColors {
     val BG_ROOT = Color.parseColor("#0B0C12")
@@ -102,6 +113,129 @@ object UiHelpers {
         }
     }
 
+    /**
+     * Dark D-pad-first modal picker that never crashes on Fire OS 5 themes and
+     * restores focus directly to [restoreFocusTo] upon dismissal.
+     */
+    fun showTvPickerDialog(
+        context: Context,
+        title: String,
+        options: List<String>,
+        selectedIndex: Int = -1,
+        restoreFocusTo: View? = null,
+        onSelected: (Int) -> Unit
+    ) {
+        val dialog = Dialog(context)
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+
+        val panel = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(
+                context,
+                ThemeColors.BG_RAIL,
+                ThemeColors.ACCENT,
+                strokeDp = 1,
+                radiusDp = 12
+            )
+            val p = dp(context, 18)
+            setPadding(p, p, p, p)
+        }
+
+        panel.addView(TextView(context).apply {
+            text = title
+            setTextColor(ThemeColors.ACCENT)
+            textSize = 16.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, 0, 0, dp(context, 12))
+        })
+
+        val scroll = ScrollView(context).apply {
+            isVerticalScrollBarEnabled = true
+            layoutParams = LinearLayout.LayoutParams(
+                dp(context, 380),
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val listBox = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        var focusTarget: Button? = null
+
+        options.forEachIndexed { idx, label ->
+            val isSel = idx == selectedIndex
+            val btn = Button(context).apply {
+                text = if (isSel) "✓  $label" else label
+                isAllCaps = false
+                gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                setTextColor(if (isSel) ThemeColors.ACCENT else ThemeColors.TEXT_PRIMARY)
+                textSize = 13f
+                isFocusable = true
+                background = focusableBg(
+                    context,
+                    normalColor = if (isSel) ThemeColors.ACCENT_DIM else ThemeColors.BG_SURFACE
+                )
+                val h = dp(context, 12)
+                val v = dp(context, 9)
+                setPadding(h, v, h, v)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(context, 6) }
+                setOnClickListener {
+                    dialog.dismiss()
+                    onSelected(idx)
+                }
+            }
+            if (isSel || focusTarget == null) focusTarget = btn
+            listBox.addView(btn)
+        }
+
+        scroll.addView(listBox)
+        panel.addView(scroll)
+
+        dialog.setContentView(panel)
+        dialog.window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            val maxH = (context.resources.displayMetrics.heightPixels * 0.80).toInt()
+            setLayout(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            if (options.size > 7) {
+                scroll.layoutParams = LinearLayout.LayoutParams(dp(context, 380), maxH - dp(context, 90))
+            }
+        }
+        dialog.setOnDismissListener {
+            restoreFocusTo?.post { restoreFocusTo.requestFocus() }
+        }
+        dialog.show()
+        focusTarget?.post { focusTarget?.requestFocus() }
+    }
+
+    fun languageDisplayName(code: String?): String {
+        val raw = code?.trim()?.lowercase()?.substringBefore("-")?.substringBefore("_")
+        if (raw.isNullOrBlank() || raw == "und") return "Undetermined"
+        return when (raw) {
+            "en", "eng" -> "English"
+            "ja", "jpn" -> "Japanese"
+            "pl", "pol" -> "Polish"
+            "ru", "rus" -> "Russian"
+            "es", "spa" -> "Spanish"
+            "fr", "fra", "fre" -> "French"
+            "de", "deu", "ger" -> "German"
+            "it", "ita" -> "Italian"
+            "pt", "por" -> "Portuguese"
+            "hi", "hin" -> "Hindi"
+            "ar", "ara" -> "Arabic"
+            "ko", "kor" -> "Korean"
+            "zh", "zho", "chi" -> "Chinese"
+            "tr", "tur" -> "Turkish"
+            "nl", "nld", "dut" -> "Dutch"
+            "uk", "ukr" -> "Ukrainian"
+            "sv", "swe" -> "Swedish"
+            "qad", "nar" -> "Audio Description"
+            else -> runCatching {
+                Locale(raw).getDisplayLanguage(Locale.ENGLISH).replaceFirstChar { it.uppercase() }
+            }.getOrDefault(raw.uppercase())
+        }
+    }
+
     fun formatDurationMs(ms: Long): String {
         val totalSec = (ms / 1000).coerceAtLeast(0)
         val hrs = totalSec / 3600
@@ -109,6 +243,11 @@ object UiHelpers {
         val secs = totalSec % 60
         return if (hrs > 0) String.format("%d:%02d:%02d", hrs, mins, secs)
         else String.format("%02d:%02d", mins, secs)
+    }
+
+    fun formatDurationSec(sec: Long): String {
+        if (sec <= 0L) return "LIVE"
+        return formatDurationMs(sec * 1000L)
     }
 
     fun getLocalIpAddress(): String {

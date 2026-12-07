@@ -220,7 +220,7 @@ object TankStorage {
 
     fun fetchManifestSync(manifestUrl: String): AddonConfig? {
         return runCatching {
-            val req = Request.Builder().url(manifestUrl).header("User-Agent", "NuvioTank/0.3").build()
+            val req = Request.Builder().url(manifestUrl).header("User-Agent", "NuvioTank/0.4").build()
             NetworkClient.httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@runCatching null
                 val body = resp.body?.string() ?: return@runCatching null
@@ -262,7 +262,8 @@ object TankStorage {
                                 if (ex.optBoolean("isRequired", false)) requiresSearch = true
                             }
                         }
-                        if (!requiresSearch && (cType == "movie" || cType == "series") && cId.isNotBlank()) {
+                        val supportedType = cType == "movie" || cType == "series" || cType == "tv" || cType == "channel"
+                        if (!requiresSearch && supportedType && cId.isNotBlank()) {
                             cats.add(AddonCatalogDef(cType, cId, cName))
                         }
                     }
@@ -274,7 +275,7 @@ object TankStorage {
                     description = desc,
                     hasStreams = hasStreams,
                     hasSubtitles = hasSubtitles,
-                    catalogs = cats.take(4)
+                    catalogs = cats.take(8)
                 )
             }
         }.getOrNull()
