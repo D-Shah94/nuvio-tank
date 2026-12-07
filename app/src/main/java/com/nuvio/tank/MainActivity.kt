@@ -1,12 +1,14 @@
 package com.nuvio.tank
 
 import android.app.AlertDialog
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Color
 import android.os.Bundle
 import android.text.TextUtils
 import android.view.Gravity
-import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.EditText
@@ -15,12 +17,15 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import coil.load
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : AppCompatActivity() {
 
@@ -29,7 +34,9 @@ class MainActivity : AppCompatActivity() {
     private var currentType = "movie"
     private lateinit var recycler: RecyclerView
     private lateinit var statusText: TextView
+    private lateinit var ipLabel: TextView
     private lateinit var playerToggleBtn: Button
+
     private val adapter = PosterAdapter { item ->
         startActivity(
             Intent(this, DetailActivity::class.java)
@@ -38,6 +45,13 @@ class MainActivity : AppCompatActivity() {
                 .putExtra("name", item.name)
                 .putExtra("poster", item.poster)
         )
+    }
+
+    private val adbAddonReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            val rawUrl = intent.getStringExtra("url") ?: return
+            installAddonUrl(rawUrl)
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -50,7 +64,6 @@ class MainActivity : AppCompatActivity() {
             setPadding(pad, UiHelpers.dp(context, 14), pad, UiHelpers.dp(context, 10))
         }
 
-        // Top Navigation Bar
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -69,6 +82,7 @@ class MainActivity : AppCompatActivity() {
             loadCatalog()
         }
         val searchBtn = makeNavButton("Search") { showSearchDialog() }
+        val addonBtn = makeNavButton("+ Addon") { showAddAddonDialog() }
         playerToggleBtn = makeNavButton(playerLabel()) {
             val next = !AddonStore.useExternalPlayer(this)
             AddonStore.setExternalPlayer(this, next)
@@ -76,8 +90,8 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "Playback: ${playerLabel()}", Toast.LENGTH_SHORT).show()
         }
 
-        val ipLabel = TextView(this).apply {
-            text = "Addons: http://${UiHelpers.getLocalIpAddress()}:8765"
+        ipLabel = TextView(this).apply {
+            text = "Starting server..."
             setTextColor(Color.parseColor("#00E5FF"))
             textSize = 13f
             gravity = Gravity.END
@@ -87,6 +101,7 @@ class MainActivity : AppCompatActivity() {
         topBar.addView(moviesBtn)
         topBar.addView(seriesBtn)
         topBar.addView(searchBtn)
+        topBar.addView(addonBtn)
         topBar.addView(playerToggleBtn)
         topBar.addView(ipLabel)
 
@@ -110,24 +125,80 @@ class MainActivity : AppCompatActivity() {
         root.addView(recycler)
         setContentView(root)
 
+        ContextCompat.registerReceiver(
+            this,
+            adbAddonReceiver,
+            IntentFilter("com.nuvio.tank.ADD_ADDON"),
+            ContextCompat.RECEIVER_EXPORTED
+        )
+
         startConfigServer()
         loadCatalog()
         moviesBtn.requestFocus()
     }
 
     private fun startConfigServer() {
-        runCatching {
-            server = PhoneConfigServer(this, 8765) {
-                runOnUiThread {
-                    playerToggleBtn.text = playerLabel()
-                    Toast.makeText(this, "Config updated from phone", Toast.LENGTH_SHORT).show()
+        val ip = UiHelpers.getLocalIpAddress()
+        scope.launch(Dispatchers.IO) {
+            val result = runCatching {
+                PhoneConfigServer(this@MainActivity, 8765) {
+                    runOnUiThread {
+                        playerToggleBtn.text = playerLabel()
+                        Toast.makeText(
+                            this@MainActivity,
+                            "Config updated from phone",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }.also { it.start() }
+            }
+            withContext(Dispatchers.Main) {
+                result.onSuccess {
+                    server = it
+                    ipLabel.text = "http://$ip:8765"
+                }.onFailure { err ->
+                    ipLabel.text = "Server err: ${err.javaClass.simpleName}"
                 }
-            }.also { it.start() }
+            }
         }
     }
 
+    private fun installAddonUrl(rawUrl: String) {
+        val clean = rawUrl.trim()
+            .replaceFirst(Regex("^stremio://", RegexOption.IGNORE_CASE), "https://")
+        if (!clean.startsWith("http")) {
+            Toast.makeText(this, "URL must start with http:// or https://", Toast.LENGTH_SHORT).show()
+            return
+        }
+        Toast.makeText(this, "Installing addon...", Toast.LENGTH_SHORT).show()
+        scope.launch(Dispatchers.IO) {
+            val added = AddonStore.addAddon(this@MainActivity, clean)
+            withContext(Dispatchers.Main) {
+                statusText.text = "Installed addon: ${added.name}"
+                Toast.makeText(this@MainActivity, "Added: ${added.name}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun showAddAddonDialog() {
+        val input = EditText(this).apply {
+            hint = "https://.../manifest.json"
+            setSingleLine(true)
+        }
+        val installed = AddonStore.getAddons(this).joinToString("\n") { "• ${it.name}" }
+        AlertDialog.Builder(this)
+            .setTitle("Add Stream Addon")
+            .setMessage("Installed:\n$installed")
+            .setView(input)
+            .setPositiveButton("Add") { _, _ ->
+                installAddonUrl(input.text.toString())
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
     private fun playerLabel(): String =
-        if (AddonStore.useExternalPlayer(this)) "Player: External" else "Player: Exo"
+        if (AddonStore.useExternalPlayer(this)) "Ext Player" else "Exo"
 
     private fun makeNavButton(label: String, onClick: () -> Unit): Button {
         return Button(this).apply {
@@ -172,13 +243,14 @@ class MainActivity : AppCompatActivity() {
             statusText.text = if (items.isEmpty()) {
                 "No results found (check internet or try another query)."
             } else {
-                "${items.size} titles • Open http://${UiHelpers.getLocalIpAddress()}:8765 on your phone to add stream addons"
+                "${items.size} titles • Use + Addon, ADB broadcast, or http://${UiHelpers.getLocalIpAddress()}:8765"
             }
         }
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        runCatching { unregisterReceiver(adbAddonReceiver) }
         server?.stop()
         scope.cancel()
     }
@@ -239,7 +311,7 @@ class MainActivity : AppCompatActivity() {
             val item = items[position]
             holder.title.text = item.name
             holder.img.load(item.poster) {
-                size(240, 360) // Keeps memory footprint low on 1 GB RAM
+                size(240, 360)
                 crossfade(false)
             }
             holder.container.setOnClickListener { onClick(item) }
