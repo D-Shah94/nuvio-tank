@@ -1,1 +1,17 @@
-Can you do it for me instead of approving in antigravity cli as I think my quota is about to run out for it hence why I provided the plan here, you can tell me which files to edit/paste code in to and which new ones to make etc. as we have been doing.
+pluginManagement {
+    repositories {
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories {
+        google()
+        mavenCentral()
+        maven("https://jitpack.io")
+    }
+}
+rootProject.name = "NuvioTank"
+include(":app")
