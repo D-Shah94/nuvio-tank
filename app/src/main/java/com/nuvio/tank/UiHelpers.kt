@@ -38,9 +38,24 @@ object UiHelpers {
 
     fun getLocalIpAddress(): String {
         return runCatching {
-            NetworkInterface.getNetworkInterfaces().toList()
-                .flatMap { it.inetAddresses.toList() }
-                .firstOrNull { !it.isLoopbackAddress && it is Inet4Address }
+            val interfaces = NetworkInterface.getNetworkInterfaces().toList()
+                .filter { it.isUp && !it.isLoopback }
+
+            val ordered = interfaces.sortedBy { iface ->
+                when {
+                    iface.name.startsWith("wlan") -> 0
+                    iface.name.startsWith("eth") -> 1
+                    iface.name.startsWith("p2p") -> 3
+                    else -> 2
+                }
+            }
+
+            ordered.flatMap { it.inetAddresses.toList() }
+                .firstOrNull {
+                    !it.isLoopbackAddress &&
+                        it is Inet4Address &&
+                        it.hostAddress != "192.168.49.1"
+                }
                 ?.hostAddress ?: "check-wifi"
         }.getOrDefault("check-wifi")
     }
