@@ -51,16 +51,33 @@ data class LibraryEntry(
     val releaseInfo: String = ""
 )
 
+data class NuvioProfile(
+    val profileIndex: Int,
+    val name: String,
+    val usesPrimaryAddons: Boolean = false
+)
+
+data class NuvioAccountSession(
+    val email: String,
+    val accessToken: String,
+    val refreshToken: String,
+    val activeProfileIndex: Int = 1,
+    val profiles: List<NuvioProfile> = listOf(NuvioProfile(1, "Main", false))
+)
+
 data class TankSettings(
     val useExternalPlayer: Boolean = false,
     val hardwareAwareSort: Boolean = true,
     val autoFailover: Boolean = true,
-    val subtitleSizeSp: Float = 21f,       // 18f (Small), 21f (Medium), 25f (Large), 29f (XL)
-    val subtitleYellow: Boolean = false,   // false = Crisp White, true = Cinema Yellow
-    val subtitleEdgeStyle: Int = 0,        // 0 = Crisp Outline, 1 = Drop Shadow, 2 = Subtle Box
-    val volumeBoostMaxStep: Int = 10,      // 0..10 (each step = +10%, max +100% / +12dB)
-    val nightMode: Boolean = false,
-    val aspectMode: Int = 0                // 0 = Fit, 1 = Zoom, 2 = Fill
+    val subtitleSizeSp: Float = 20f,         // 14, 16, 18, 20, 22, 24, 28
+    val subtitleYellow: Boolean = false,
+    val subtitleEdgeStyle: Int = 0,          // 0 = Crisp Outline, 1 = Drop Shadow, 2 = Subtle Box
+    val nightMode: Boolean = false,          // Real EQ bass cut + vocal clarity boost
+    val aspectMode: Int = 0,                 // 0 = Fit, 1 = Zoom, 2 = Fill
+    val appVolumePercent: Int = 100,         // 0..200 (0-100 ExoPlayer curve, 105-200 LoudnessEnhancer)
+    val preferredAudioLang: String = "en",   // "en", "ja", "es", "fr", "hi", "de", "auto"
+    val skipAudioDescription: Boolean = true,
+    val preferredSubLang: String = "en"      // "en", "off", "es", "fr", "ar", "auto"
 )
 
 object TankStorage {
@@ -69,6 +86,8 @@ object TankStorage {
     private const val KEY_ADDONS = "addons_v2"
     private const val KEY_HISTORY = "watch_history"
     private const val KEY_LIBRARY = "library_items"
+    private const val KEY_M3U_URL = "iptv_m3u_url"
+    private const val KEY_ACCOUNT = "nuvio_account_json"
 
     const val DEFAULT_CINEMETA = "https://v3-cinemeta.strem.io/manifest.json"
 
@@ -79,9 +98,8 @@ object TankStorage {
 
     fun getAddons(context: Context): List<AddonConfig> {
         val p = prefs(context)
-        var raw = p.getString(KEY_ADDONS, null)
+        val raw = p.getString(KEY_ADDONS, null)
 
-        // One-time migration from v0.1 preferences so you keep your AIOStreams install
         if (raw.isNullOrBlank()) {
             val oldRaw = context.getSharedPreferences(LEGACY_PREFS, Context.MODE_PRIVATE)
                 .getString("addons_json", null)
@@ -121,13 +139,7 @@ object TankStorage {
                 if (cArr != null) {
                     for (j in 0 until cArr.length()) {
                         val c = cArr.getJSONObject(j)
-                        cats.add(
-                            AddonCatalogDef(
-                                type = c.optString("type"),
-                                id = c.optString("id"),
-                                name = c.optString("name")
-                            )
-                        )
+                        cats.add(AddonCatalogDef(c.optString("type"), c.optString("id"), c.optString("name")))
                     }
                 }
                 list.add(
@@ -145,7 +157,7 @@ object TankStorage {
         return list.ifEmpty { listOf(defaultCinemeta()) }
     }
 
-    private fun defaultCinemeta() = AddonConfig(
+    fun defaultCinemeta() = AddonConfig(
         manifestUrl = DEFAULT_CINEMETA,
         name = "Cinemeta",
         description = "Official catalog & metadata provider",
@@ -206,9 +218,9 @@ object TankStorage {
         saveAddons(context, updated.ifEmpty { listOf(defaultCinemeta()) })
     }
 
-    private fun fetchManifestSync(manifestUrl: String): AddonConfig? {
+    fun fetchManifestSync(manifestUrl: String): AddonConfig? {
         return runCatching {
-            val req = Request.Builder().url(manifestUrl).header("User-Agent", "NuvioTank/0.2").build()
+            val req = Request.Builder().url(manifestUrl).header("User-Agent", "NuvioTank/0.3").build()
             NetworkClient.httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@runCatching null
                 val body = resp.body?.string() ?: return@runCatching null
@@ -242,7 +254,6 @@ object TankStorage {
                         val cType = c.optString("type")
                         val cId = c.optString("id")
                         val cName = c.optString("name", cId)
-                        // Skip search-only catalogs that require a mandatory search param
                         val extras = c.optJSONArray("extra")
                         var requiresSearch = false
                         if (extras != null) {
@@ -267,6 +278,68 @@ object TankStorage {
                 )
             }
         }.getOrNull()
+    }
+
+    // --- Live TV M3U URL ---
+
+    fun getM3uUrl(context: Context): String =
+        prefs(context).getString(KEY_M3U_URL, "") ?: ""
+
+    fun setM3uUrl(context: Context, url: String) {
+        prefs(context).edit().putString(KEY_M3U_URL, url.trim()).apply()
+    }
+
+    // --- Nuvio Account Session ---
+
+    fun getAccountSession(context: Context): NuvioAccountSession? {
+        val raw = prefs(context).getString(KEY_ACCOUNT, null) ?: return null
+        return runCatching {
+            val o = JSONObject(raw)
+            val profiles = mutableListOf<NuvioProfile>()
+            val pArr = o.optJSONArray("profiles")
+            if (pArr != null) {
+                for (i in 0 until pArr.length()) {
+                    val p = pArr.getJSONObject(i)
+                    profiles.add(
+                        NuvioProfile(
+                            profileIndex = p.optInt("idx", 1),
+                            name = p.optString("name", "Profile ${i + 1}"),
+                            usesPrimaryAddons = p.optBoolean("primaryAddons", false)
+                        )
+                    )
+                }
+            }
+            NuvioAccountSession(
+                email = o.getString("email"),
+                accessToken = o.getString("access"),
+                refreshToken = o.getString("refresh"),
+                activeProfileIndex = o.optInt("activeProfile", 1),
+                profiles = profiles.ifEmpty { listOf(NuvioProfile(1, "Main", false)) }
+            )
+        }.getOrNull()
+    }
+
+    fun saveAccountSession(context: Context, session: NuvioAccountSession?) {
+        if (session == null) {
+            prefs(context).edit().remove(KEY_ACCOUNT).apply()
+            return
+        }
+        val pArr = JSONArray()
+        session.profiles.forEach { p ->
+            pArr.put(
+                JSONObject()
+                    .put("idx", p.profileIndex)
+                    .put("name", p.name)
+                    .put("primaryAddons", p.usesPrimaryAddons)
+            )
+        }
+        val obj = JSONObject()
+            .put("email", session.email)
+            .put("access", session.accessToken)
+            .put("refresh", session.refreshToken)
+            .put("activeProfile", session.activeProfileIndex)
+            .put("profiles", pArr)
+        prefs(context).edit().putString(KEY_ACCOUNT, obj.toString()).apply()
     }
 
     // --- Continue Watching / History ---
@@ -326,7 +399,6 @@ object TankStorage {
     fun saveWatchProgress(context: Context, progress: WatchProgress) {
         if (progress.contentId.isBlank() || progress.durationMs <= 0L) return
 
-        // Update home Continue Watching list (keep latest 24 entries)
         val existing = getContinueWatching(context)
             .filterNot { it.contentId == progress.contentId }
             .toMutableList()
@@ -351,7 +423,6 @@ object TankStorage {
         }
         prefs(context).edit().putString(KEY_HISTORY, arr.toString()).apply()
 
-        // Also store per-episode progress for series checkmarks
         if (progress.type == "series") {
             val key = "ep_progress_${progress.contentId}"
             val obj = runCatching { JSONObject(prefs(context).getString(key, "{}") ?: "{}") }
@@ -365,28 +436,6 @@ object TankStorage {
             )
             prefs(context).edit().putString(key, obj.toString()).apply()
         }
-    }
-
-    fun removeFromContinueWatching(context: Context, contentId: String) {
-        val remaining = getContinueWatching(context).filterNot { it.contentId == contentId }
-        val arr = JSONArray()
-        remaining.forEach { w ->
-            arr.put(
-                JSONObject()
-                    .put("contentId", w.contentId)
-                    .put("type", w.type)
-                    .put("name", w.name)
-                    .put("poster", w.poster ?: "")
-                    .put("videoId", w.videoId)
-                    .put("season", w.season)
-                    .put("episode", w.episode)
-                    .put("episodeTitle", w.episodeTitle)
-                    .put("positionMs", w.positionMs)
-                    .put("durationMs", w.durationMs)
-                    .put("updatedAt", w.updatedAt)
-            )
-        }
-        prefs(context).edit().putString(KEY_HISTORY, arr.toString()).apply()
     }
 
     // --- Library / Watchlist ---
@@ -412,16 +461,9 @@ object TankStorage {
         return list
     }
 
-    fun isInLibrary(context: Context, id: String): Boolean =
-        getLibrary(context).any { it.id == id }
-
-    fun toggleLibrary(context: Context, entry: LibraryEntry): Boolean {
-        val current = getLibrary(context).toMutableList()
-        val removed = current.removeAll { it.id == entry.id }
-        if (!removed) current.add(0, entry)
-
+    fun saveLibrary(context: Context, entries: List<LibraryEntry>) {
         val arr = JSONArray()
-        current.forEach { item ->
+        entries.distinctBy { it.id }.take(200).forEach { item ->
             arr.put(
                 JSONObject()
                     .put("id", item.id)
@@ -432,6 +474,16 @@ object TankStorage {
             )
         }
         prefs(context).edit().putString(KEY_LIBRARY, arr.toString()).apply()
+    }
+
+    fun isInLibrary(context: Context, id: String): Boolean =
+        getLibrary(context).any { it.id == id }
+
+    fun toggleLibrary(context: Context, entry: LibraryEntry): Boolean {
+        val current = getLibrary(context).toMutableList()
+        val removed = current.removeAll { it.id == entry.id }
+        if (!removed) current.add(0, entry)
+        saveLibrary(context, current)
         return !removed
     }
 
@@ -443,12 +495,15 @@ object TankStorage {
             useExternalPlayer = p.getBoolean("set_ext_player", false),
             hardwareAwareSort = p.getBoolean("set_hw_sort", true),
             autoFailover = p.getBoolean("set_failover", true),
-            subtitleSizeSp = p.getFloat("set_sub_size", 21f),
+            subtitleSizeSp = p.getFloat("set_sub_size", 20f),
             subtitleYellow = p.getBoolean("set_sub_yellow", false),
             subtitleEdgeStyle = p.getInt("set_sub_edge", 0),
-            volumeBoostMaxStep = p.getInt("set_boost_max", 10),
             nightMode = p.getBoolean("set_night_mode", false),
-            aspectMode = p.getInt("set_aspect_mode", 0)
+            aspectMode = p.getInt("set_aspect_mode", 0),
+            appVolumePercent = p.getInt("set_app_vol", 100).coerceIn(0, 200),
+            preferredAudioLang = p.getString("set_audio_lang", "en") ?: "en",
+            skipAudioDescription = p.getBoolean("set_skip_ad", true),
+            preferredSubLang = p.getString("set_sub_lang", "en") ?: "en"
         )
     }
 
@@ -461,9 +516,12 @@ object TankStorage {
             .putFloat("set_sub_size", next.subtitleSizeSp)
             .putBoolean("set_sub_yellow", next.subtitleYellow)
             .putInt("set_sub_edge", next.subtitleEdgeStyle)
-            .putInt("set_boost_max", next.volumeBoostMaxStep)
             .putBoolean("set_night_mode", next.nightMode)
             .putInt("set_aspect_mode", next.aspectMode)
+            .putInt("set_app_vol", next.appVolumePercent.coerceIn(0, 200))
+            .putString("set_audio_lang", next.preferredAudioLang)
+            .putBoolean("set_skip_ad", next.skipAudioDescription)
+            .putString("set_sub_lang", next.preferredSubLang)
             .apply()
         return next
     }
