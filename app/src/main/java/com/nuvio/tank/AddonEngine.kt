@@ -10,6 +10,7 @@ import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
 
 data class MetaItem(
     val id: String,
@@ -58,7 +59,9 @@ data class StreamItem(
     val audioUrl: String? = null,
     val languageBadge: String = "",
     val ytId: String? = null,
-    val isYouTube: Boolean = false
+    val isYouTube: Boolean = false,
+    val trashTier: String = "",
+    val isLastUsed: Boolean = false
 )
 
 data class ExternalSubtitle(
@@ -82,6 +85,69 @@ object AddonEngine {
 
     private fun enc(value: String): String =
         URLEncoder.encode(value.trim(), "UTF-8").replace("+", "%20")
+
+    fun streamFingerprint(stream: StreamItem): String {
+        val coreTitle = stream.title.lowercase()
+            .replace(Regex("[^a-z0-9]+"), " ")
+            .trim()
+            .take(64)
+        return "${stream.addonName.lowercase()}|${stream.resolution}|${stream.codec}|${stream.sizeText}|$coreTitle"
+    }
+
+    fun parseRuntimeMs(runtime: String): Long {
+        if (runtime.isBlank()) return 0L
+        val lower = runtime.lowercase()
+        val hm = Regex("(\\d+)\\s*h(?:ours?|rs?)?\\s*(\\d+)?\\s*m?").find(lower)
+        if (hm != null) {
+            val h = hm.groupValues[1].toLongOrNull() ?: 0L
+            val m = hm.groupValues[2].toLongOrNull() ?: 0L
+            val totalMin = (h * 60L) + m
+            if (totalMin > 0L) return totalMin * 60_000L
+        }
+        val mOnly = Regex("(\\d+)\\s*min").find(lower)?.groupValues?.get(1)?.toLongOrNull()
+            ?: Regex("^\\s*(\\d+)\\s*$").find(lower)?.groupValues?.get(1)?.toLongOrNull()
+        return if (mOnly != null && mOnly > 0L) mOnly * 60_000L else 0L
+    }
+
+    /**
+     * Fires parallel 2-second Range/HEAD probes against the top [maxCandidates] HTTP streams
+     * to skip dead debrid/HTTP links before launching ExoPlayer.
+     */
+    suspend fun probeFirstAliveStreamIndex(
+        streams: List<StreamItem>,
+        maxCandidates: Int = 3
+    ): Int = coroutineScope {
+        val candidates = streams.mapIndexedNotNull { idx, s ->
+            val u = s.url ?: return@mapIndexedNotNull null
+            idx to (u to s.headers)
+        }.take(maxCandidates)
+
+        if (candidates.size <= 1) return@coroutineScope candidates.firstOrNull()?.first ?: 0
+
+        val fastClient = NetworkClient.httpClient.newBuilder()
+            .connectTimeout(2, TimeUnit.SECONDS)
+            .readTimeout(2, TimeUnit.SECONDS)
+            .build()
+
+        val results = candidates.map { (idx, pair) ->
+            async(Dispatchers.IO) {
+                val (url, headers) = pair
+                val alive = runCatching {
+                    val reqBuilder = Request.Builder()
+                        .url(url)
+                        .header("Range", "bytes=0-0")
+                        .header("User-Agent", "NuvioTank/0.6")
+                    headers.forEach { (k, v) -> reqBuilder.header(k, v) }
+                    fastClient.newCall(reqBuilder.build()).execute().use { resp ->
+                        resp.code in 200..299 || resp.code == 405 || resp.code == 416
+                    }
+                }.getOrDefault(false)
+                idx to alive
+            }
+        }.awaitAll()
+
+        results.firstOrNull { it.second }?.first ?: candidates.first().first
+    }
 
     private fun parseMetaArray(metas: JSONArray?, fallbackType: String): List<MetaItem> {
         if (metas == null) return emptyList()
@@ -284,7 +350,16 @@ object AddonEngine {
                 }
             }.awaitAll().flatten()
 
-            if (settings.hardwareAwareSort) raw.sortedByDescending { it.compatScore } else raw
+            val lastFp = TankStorage.getLastWorkingStream(context, videoId)
+            val tagged = if (lastFp != null) {
+                raw.map { s ->
+                    if (streamFingerprint(s) == lastFp) {
+                        s.copy(isLastUsed = true, compatScore = s.compatScore + 140)
+                    } else s
+                }
+            } else raw
+
+            if (settings.hardwareAwareSort) tagged.sortedByDescending { it.compatScore } else tagged
         }
 
     /**
@@ -414,6 +489,32 @@ object AddonEngine {
             "DTS", "FLAC/Opus", "TrueHD" -> score += 4
         }
 
+        // TRaSH-aligned release quality & group tiering
+        val isCamOrTs = Regex("\\b(cam|hdcam|ts|hdts|telesync|telecine|tc|workprint|r5|scr|dvdscr)\\b")
+            .containsMatchIn(lower)
+        val isVettedGroup = Regex(
+            "(?:[-\\.\\s\\[])(ntb|flux|ntg|cmrg|framestor|don|ctrlhd|d-z0n3|playbd|playweb|sbr|hifi|tayto|smurf|successfulcrab|peculate|monkee|kitsune|subsplease|erai-raws|judas|ember|asw|yameii|mtbb|goodjobmedia)(?:[\\]\\s\\.]|$)"
+        ).containsMatchIn(lower)
+        val isCleanSource = Regex("\\b(web[-\\.]?dl|bluray|blu-ray|bdrip|webrip)\\b").containsMatchIn(lower)
+
+        var trashTier = ""
+        when {
+            isCamOrTs -> {
+                score -= 70
+                friendly = false
+                trashTier = "⚠ CAM/TS"
+            }
+            isVettedGroup -> {
+                score += 18
+                trashTier = "TRaSH+"
+            }
+            isCleanSource -> {
+                score += 8
+            }
+        }
+
+        // Language & Audio Description analysis on subtitle-stripped text
+
         // Language & Audio Description analysis on subtitle-stripped text
         val audioScope = stripSubtitleMetadata(rawTitle)
         val audioLower = audioScope.lowercase()
@@ -501,7 +602,9 @@ object AddonEngine {
             compatScore = score,
             languageBadge = langBadge,
             ytId = ytId,
-            isYouTube = ytId != null && url == null
+            ytId = ytId,
+            isYouTube = ytId != null && url == null,
+            trashTier = trashTier
         )
     }
 

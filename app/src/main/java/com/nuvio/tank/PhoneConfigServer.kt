@@ -2,6 +2,9 @@ package com.nuvio.tank
 
 import android.content.Context
 import fi.iki.elonen.NanoHTTPD
+import org.json.JSONObject
+import java.io.File
+import java.net.URLEncoder
 
 class PhoneConfigServer(
     private val context: Context,
@@ -11,20 +14,236 @@ class PhoneConfigServer(
 ) : NanoHTTPD(port) {
 
     override fun serve(session: IHTTPSession): Response {
-        // Direct JSON backup file download
-        if (session.method == Method.GET && session.uri == "/backup.json") {
-            val json = TankStorage.exportBackupJson(context)
+        val uri = session.uri
+
+        // 1. Live Player Status JSON (polled by /remote)
+        if (session.method == Method.GET && uri == "/api/status") {
+            val fallbackVol = TankStorage.getSettings(context).appVolumePercent
+            val st = PlayerRemoteBus.getPlayerState(fallbackVol)
+            val json = JSONObject()
+                .put("active", st.active)
+                .put("title", st.title)
+                .put("isPlaying", st.isPlaying)
+                .put("isLiveTv", st.isLiveTv)
+                .put("volumePercent", st.volumePercent)
+                .put("positionText", st.positionText)
+                .put("canZapChannels", st.canZapChannels)
+                .toString()
+            return newFixedLengthResponse(Response.Status.OK, "application/json", json)
+        }
+
+        // 2. Remote Command API (AJAX from /remote)
+        if (session.method == Method.POST && uri == "/api/remote") {
+            val files = HashMap<String, String>()
+            runCatching { session.parseBody(files) }
+            val cmd = session.parameters["cmd"]?.firstOrNull().orEmpty()
+            val arg = session.parameters["val"]?.firstOrNull().orEmpty()
+            var ok = true
+            when (cmd) {
+                "play_pause" -> ok = PlayerRemoteBus.playPause()
+                "seek" -> ok = PlayerRemoteBus.seekDelta(arg.toLongOrNull() ?: 0L)
+                "mute" -> ok = PlayerRemoteBus.toggleMute()
+                "zap" -> ok = PlayerRemoteBus.zapChannel(arg.toIntOrNull() ?: 0)
+                "volume" -> {
+                    val v = (arg.toIntOrNull() ?: 100).coerceIn(0, 200)
+                    if (!PlayerRemoteBus.setVolume(v)) {
+                        TankStorage.updateSettings(context) { it.copy(appVolumePercent = v) }
+                    }
+                }
+                "search" -> {
+                    val mode = session.parameters["mode"]?.firstOrNull() ?: "vod"
+                    val q = arg.trim()
+                    if (q.isNotBlank()) ok = PlayerRemoteBus.triggerSearch(mode, q)
+                }
+                else -> ok = false
+            }
+            return newFixedLengthResponse(
+                Response.Status.OK,
+                "application/json",
+                JSONObject().put("ok", ok).toString()
+            )
+        }
+
+        // 3. Plain or PIN-Encrypted JSON Backup Download
+        if (session.method == Method.GET && uri == "/backup.json") {
+            val pin = session.parameters["pin"]?.firstOrNull().orEmpty().trim()
+            val json = TankStorage.exportBackupJson(context, pin)
+            val fname = if (pin.isNotBlank()) "nuvio-tank-backup-encrypted.json" else "nuvio-tank-backup.json"
             return newFixedLengthResponse(Response.Status.OK, "application/json", json).apply {
-                addHeader("Content-Disposition", "attachment; filename=\"nuvio-tank-backup.json\"")
+                addHeader("Content-Disposition", "attachment; filename=\"$fname\"")
             }
         }
 
+        // 4. Dedicated Phone TV Remote & Search Keyboard Page
+        if (uri == "/remote") {
+            return serveRemotePage(session)
+        }
+
+        return serveSetupPage(session)
+    }
+
+    private fun serveRemotePage(session: IHTTPSession): Response {
+        var msg = ""
+        var isError = false
+        if (session.method == Method.POST) {
+            runCatching {
+                session.parseBody(HashMap())
+                when (session.parameters["action"]?.firstOrNull()) {
+                    "remote_cast" -> {
+                        val url = session.parameters["cast_url"]?.firstOrNull().orEmpty().trim()
+                        if (url.startsWith("http://", true) || url.startsWith("https://", true)) {
+                            onRemoteCast(url)
+                            msg = "Sent to Fire TV Stick!"
+                        } else {
+                            msg = "URL must start with http:// or https://"
+                            isError = true
+                        }
+                    }
+                    "remote_search" -> {
+                        val mode = session.parameters["mode"]?.firstOrNull() ?: "vod"
+                        val q = session.parameters["query"]?.firstOrNull().orEmpty().trim()
+                        if (q.isNotBlank()) {
+                            PlayerRemoteBus.triggerSearch(mode, q)
+                            msg = "Searching \"$q\" on TV..."
+                        }
+                    }
+                }
+            }
+        }
+
+        val fallbackVol = TankStorage.getSettings(context).appVolumePercent
+        val st = PlayerRemoteBus.getPlayerState(fallbackVol)
+
+        val html = """
+            <!DOCTYPE html>
+            <html>
+            <head>
+              <meta name="viewport" content="width=device-width,initial-scale=1"/>
+              <title>Nuvio Tank Remote</title>
+              <style>
+                * { box-sizing: border-box; }
+                body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #0A0B11; color: #F4F6FA; max-width: 560px; margin: 16px auto; padding: 0 16px 40px; }
+                .tabs { display: flex; gap: 8px; margin-bottom: 16px; }
+                .tab { flex: 1; text-align: center; text-decoration: none; padding: 10px; border-radius: 8px; font-weight: 700; font-size: 14px; background: #171A27; color: #9DA5B8; border: 1px solid #262B3E; }
+                .tab.active { background: #123A44; color: #00E5FF; border-color: #00E5FF; }
+                .card { background: #171A27; border: 1px solid #262B3E; padding: 14px; border-radius: 12px; margin-bottom: 14px; }
+                h3 { margin: 0 0 10px; font-size: 15px; color: #00E5FF; }
+                input, select { width: 100%; padding: 11px; border-radius: 8px; border: 1px solid #2A3045; background: #0F111A; color: #fff; font-size: 15px; }
+                button { padding: 11px 14px; border: 0; border-radius: 8px; background: #00E5FF; color: #051318; font-weight: 700; cursor: pointer; font-size: 14px; }
+                button.sec { background: #23283B; color: #F4F6FA; border: 1px solid #353D58; }
+                .btn-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-top: 10px; }
+                .btn-row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 8px; }
+                .vol-slider { width: 100%; accent-color: #00E5FF; margin: 10px 0; height: 28px; }
+                .meta { color: #9DA5B8; font-size: 13px; margin-bottom: 6px; }
+                .now-title { font-size: 16px; font-weight: 700; margin-bottom: 4px; }
+                .msg { background: ${if (isError) "#451A1A" else "#123B2B"}; border: 1px solid ${if (isError) "#B91C1C" else "#1E6B4B"}; color: ${if (isError) "#FECACA" else "#A7F3D0"}; padding: 10px; border-radius: 8px; margin-bottom: 12px; font-size: 13.5px; }
+              </style>
+            </head>
+            <body>
+              <div class="tabs">
+                <a class="tab active" href="/remote">📱 TV Remote</a>
+                <a class="tab" href="/">⚙ Setup & Addons</a>
+              </div>
+              ${if (msg.isNotBlank()) "<div class='msg'>${escapeHtml(msg)}</div>" else ""}
+
+              <div class="card">
+                <h3>Now Playing</h3>
+                <div id="nowTitle" class="now-title">${escapeHtml(if (st.active) st.title else "Idle (Browse Mode)")}</div>
+                <div id="nowPos" class="meta">${escapeHtml(if (st.active) st.positionText else "Start a movie, episode, Live TV channel, or YouTube video")}</div>
+                <div class="btn-row2">
+                  <button onclick="sendCmd('play_pause')">⏯ Play / Pause</button>
+                  <button class="sec" onclick="sendCmd('mute')">🔇 Mute / Unmute</button>
+                </div>
+                <div class="btn-row">
+                  <button class="sec" onclick="sendCmd('seek', -30000)">-30s</button>
+                  <button class="sec" onclick="sendCmd('seek', -15000)">-15s</button>
+                  <button class="sec" onclick="sendCmd('seek', 15000)">+15s</button>
+                  <button class="sec" onclick="sendCmd('seek', 30000)">+30s</button>
+                </div>
+                <div id="zapRow" class="btn-row2" style="display:${if (st.canZapChannels) "grid" else "none"}">
+                  <button class="sec" onclick="sendCmd('zap', -1)">◀ Prev Channel</button>
+                  <button class="sec" onclick="sendCmd('zap', 1)">Next Channel ▶</button>
+                </div>
+              </div>
+
+              <div class="card">
+                <h3>Bluetooth / App Volume: <span id="volTxt">${st.volumePercent}%</span></h3>
+                <input id="volRange" class="vol-slider" type="range" min="0" max="200" step="5" value="${st.volumePercent}" oninput="onVolInput(this.value)" onchange="sendVol(this.value)"/>
+                <div class="btn-row">
+                  <button class="sec" onclick="setVolPreset(50)">50%</button>
+                  <button class="sec" onclick="setVolPreset(100)">100%</button>
+                  <button class="sec" onclick="setVolPreset(140)">+40%</button>
+                  <button class="sec" onclick="setVolPreset(180)">+80%</button>
+                </div>
+              </div>
+
+              <div class="card">
+                <h3>🔍 Phone Keyboard Search (Sends Straight to TV)</h3>
+                <form method="post">
+                  <input type="hidden" name="action" value="remote_search"/>
+                  <div style="display:flex;gap:8px;margin-bottom:8px">
+                    <select name="mode" style="width:42%">
+                      <option value="vod">Movies & Series</option>
+                      <option value="youtube">YouTube</option>
+                    </select>
+                    <input type="text" name="query" placeholder="Type title to search..." required/>
+                  </div>
+                  <button type="submit" style="width:100%">Search on Fire TV</button>
+                </form>
+              </div>
+
+              <div class="card">
+                <h3>▶ Cast URL / YouTube Link to TV</h3>
+                <form method="post" style="display:flex;gap:8px">
+                  <input type="hidden" name="action" value="remote_cast"/>
+                  <input type="text" name="cast_url" placeholder="https://youtu.be/... or direct video URL" required/>
+                  <button type="submit">Play</button>
+                </form>
+              </div>
+
+              <script>
+                let volTimer = null;
+                function sendCmd(cmd, val) {
+                  const body = 'cmd=' + encodeURIComponent(cmd) + (val !== undefined ? '&val=' + encodeURIComponent(val) : '');
+                  fetch('/api/remote', { method: 'POST', headers: {'Content-Type':'application/x-www-form-urlencoded'}, body })
+                    .then(() => setTimeout(refreshStatus, 250));
+                }
+                function onVolInput(v) {
+                  document.getElementById('volTxt').textContent = v + '%' + (v > 100 ? ' (Boost)' : '');
+                  clearTimeout(volTimer);
+                  volTimer = setTimeout(() => sendVol(v), 120);
+                }
+                function sendVol(v) { sendCmd('volume', v); }
+                function setVolPreset(v) {
+                  document.getElementById('volRange').value = v;
+                  onVolInput(v);
+                }
+                function refreshStatus() {
+                  fetch('/api/status').then(r => r.json()).then(st => {
+                    document.getElementById('nowTitle').textContent = st.active ? st.title : 'Idle (Browse Mode)';
+                    document.getElementById('nowPos').textContent = st.active ? ((st.isPlaying ? '▶ ' : '⏸ ') + st.positionText) : 'Ready for search or playback';
+                    document.getElementById('zapRow').style.display = st.canZapChannels ? 'grid' : 'none';
+                    document.getElementById('volTxt').textContent = st.volumePercent + '%' + (st.volumePercent > 100 ? ' (Boost)' : '');
+                    document.getElementById('volRange').value = st.volumePercent;
+                  }).catch(() => {});
+                }
+                setInterval(refreshStatus, 2500);
+              </script>
+            </body>
+            </html>
+        """.trimIndent()
+
+        return newFixedLengthResponse(Response.Status.OK, "text/html", html)
+    }
+
+    private fun serveSetupPage(session: IHTTPSession): Response {
         var statusMsg = ""
         var isError = false
 
         if (session.method == Method.POST) {
             runCatching {
-                session.parseBody(HashMap())
+                val files = HashMap<String, String>()
+                session.parseBody(files)
                 val action = session.parameters["action"]?.firstOrNull()
                 when (action) {
                     "remote_cast" -> {
@@ -104,6 +323,24 @@ class PhoneConfigServer(
                         statusMsg = if (url.isBlank()) "Cleared Live TV M3U playlist" else "Saved Live TV M3U playlist"
                         onConfigChanged()
                     }
+                    "save_epg" -> {
+                        val url = session.parameters["epg_url"]?.firstOrNull().orEmpty()
+                        TankStorage.setEpgUrl(context, url)
+                        LiveTvEngine.clearCache()
+                        statusMsg = if (url.isBlank()) "Cleared XMLTV EPG URL" else "Saved XMLTV EPG URL (Now & Next active)"
+                        onConfigChanged()
+                    }
+                    "use_xtream_epg" -> {
+                        val xt = TankStorage.getXtreamConfig(context)
+                        if (xt != null && xt.isValid) {
+                            val u = URLEncoder.encode(xt.username.trim(), "UTF-8")
+                            val p = URLEncoder.encode(xt.password.trim(), "UTF-8")
+                            TankStorage.setEpgUrl(context, "${xt.normalizedBase}/xmltv.php?username=$u&password=$p")
+                            LiveTvEngine.clearCache()
+                            statusMsg = "Configured Xtream XMLTV EPG URL"
+                            onConfigChanged()
+                        }
+                    }
                     "save_xtream" -> {
                         val server = session.parameters["xt_server"]?.firstOrNull().orEmpty().trim()
                         val user = session.parameters["xt_user"]?.firstOrNull().orEmpty().trim()
@@ -126,6 +363,39 @@ class PhoneConfigServer(
                             }
                         }
                     }
+                    "upload_font" -> {
+                        val tmpPath = files["font_file"]
+                        val origName = session.parameters["font_file"]?.firstOrNull().orEmpty()
+                        val safeName = File(origName).name.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                        if (tmpPath.isNullOrBlank() || (!safeName.endsWith(".ttf", true) && !safeName.endsWith(".otf", true))) {
+                            statusMsg = "Please choose a valid .ttf or .otf font file"
+                            isError = true
+                        } else {
+                            val srcFile = File(tmpPath)
+                            if (srcFile.length() > 5L * 1024L * 1024L) {
+                                statusMsg = "Font file must be under 5 MB"
+                                isError = true
+                            } else {
+                                val dest = File(TankStorage.getFontsDir(context), safeName)
+                                srcFile.copyTo(dest, overwrite = true)
+                                TankStorage.updateSettings(context) { it.copy(customSubtitleFont = safeName) }
+                                statusMsg = "Uploaded & activated subtitle font: $safeName"
+                                onConfigChanged()
+                            }
+                        }
+                    }
+                    "select_font" -> {
+                        val fname = session.parameters["font_name"]?.firstOrNull().orEmpty()
+                        TankStorage.updateSettings(context) { it.copy(customSubtitleFont = fname) }
+                        statusMsg = if (fname.isBlank()) "Switched to System Default font" else "Active subtitle font: $fname"
+                        onConfigChanged()
+                    }
+                    "delete_font" -> {
+                        val fname = session.parameters["font_name"]?.firstOrNull().orEmpty()
+                        TankStorage.deleteCustomFont(context, fname)
+                        statusMsg = "Deleted font: $fname"
+                        onConfigChanged()
+                    }
                     "set_audio_lang" -> {
                         val lang = session.parameters["lang"]?.firstOrNull() ?: "en"
                         TankStorage.updateSettings(context) { it.copy(preferredAudioLang = lang) }
@@ -134,7 +404,8 @@ class PhoneConfigServer(
                     }
                     "import_backup" -> {
                         val rawJson = session.parameters["backup_json"]?.firstOrNull().orEmpty()
-                        val (ok, msg) = TankStorage.importBackupJson(context, rawJson)
+                        val pin = session.parameters["backup_pin"]?.firstOrNull().orEmpty().trim()
+                        val (ok, msg) = TankStorage.importBackupJson(context, rawJson, pin)
                         statusMsg = msg
                         isError = !ok
                         if (ok) onConfigChanged()
@@ -149,8 +420,10 @@ class PhoneConfigServer(
         val account = TankStorage.getAccountSession(context)
         val addons = TankStorage.getAddons(context)
         val m3uUrl = TankStorage.getM3uUrl(context)
+        val epgUrl = TankStorage.getEpgUrl(context)
         val xtream = TankStorage.getXtreamConfig(context)
         val settings = TankStorage.getSettings(context)
+        val customFonts = TankStorage.listCustomFonts(context)
 
         val accountHtml = if (account == null) {
             """
@@ -216,6 +489,34 @@ class PhoneConfigServer(
             """.trimIndent()
         }.joinToString("")
 
+        val fontRows = buildString {
+            val sysActive = settings.customSubtitleFont.isBlank()
+            append(
+                """
+                <div class="card">
+                  <div class="card-info"><div class="addon-title">System Default Font</div></div>
+                  <div class="card-action">
+                    <form method="post" style="margin:0"><input type="hidden" name="action" value="select_font"/><input type="hidden" name="font_name" value=""/><button class="${if (sysActive) "" else "secondary"} small" type="submit">${if (sysActive) "✓ Active" else "Use"}</button></form>
+                  </div>
+                </div>
+                """.trimIndent()
+            )
+            customFonts.forEach { f ->
+                val act = settings.customSubtitleFont == f
+                append(
+                    """
+                    <div class="card">
+                      <div class="card-info"><div class="addon-title">${escapeHtml(f)}</div></div>
+                      <div class="card-action row-btns">
+                        <form method="post" style="margin:0"><input type="hidden" name="action" value="select_font"/><input type="hidden" name="font_name" value="${escapeHtml(f)}"/><button class="${if (act) "" else "secondary"} small" type="submit">${if (act) "✓ Active" else "Use"}</button></form>
+                        <form method="post" style="margin:0"><input type="hidden" name="action" value="delete_font"/><input type="hidden" name="font_name" value="${escapeHtml(f)}"/><button class="danger small" type="submit">Del</button></form>
+                      </div>
+                    </div>
+                    """.trimIndent()
+                )
+            }
+        }
+
         val langOptions = listOf(
             "en" to "English",
             "ja" to "Japanese (Anime)",
@@ -229,6 +530,10 @@ class PhoneConfigServer(
             "<option value=\"$code\" $sel>$label</option>"
         }
 
+        val xtEpgBtn = if (xtream != null && xtream.isValid) {
+            """<form method="post" style="display:inline-block;margin:8px 0 0 8px"><input type="hidden" name="action" value="use_xtream_epg"/><button class="secondary" type="submit">Auto-Fill Xtream EPG</button></form>"""
+        } else ""
+
         val html = """
             <!DOCTYPE html>
             <html>
@@ -237,10 +542,13 @@ class PhoneConfigServer(
               <title>Nuvio Tank Companion</title>
               <style>
                 * { box-sizing: border-box; }
-                body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #0A0B11; color: #F4F6FA; max-width: 700px; margin: 18px auto; padding: 0 16px 48px; }
-                h2 { color: #00E5FF; margin-bottom: 4px; }
-                h3 { color: #CBD5E1; margin: 24px 0 10px; font-size: 16px; }
-                .sub { color: #9DA5B8; font-size: 13px; margin-bottom: 16px; }
+                body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #0A0B11; color: #F4F6FA; max-width: 700px; margin: 16px auto; padding: 0 16px 48px; }
+                .tabs { display: flex; gap: 8px; margin-bottom: 16px; }
+                .tab { flex: 1; text-align: center; text-decoration: none; padding: 10px; border-radius: 8px; font-weight: 700; font-size: 14px; background: #171A27; color: #9DA5B8; border: 1px solid #262B3E; }
+                .tab.active { background: #123A44; color: #00E5FF; border-color: #00E5FF; }
+                h2 { color: #00E5FF; margin: 0 0 4px; }
+                h3 { color: #CBD5E1; margin: 22px 0 10px; font-size: 15.5px; }
+                .sub { color: #9DA5B8; font-size: 13px; margin-bottom: 14px; }
                 input, select, textarea { width: 100%; padding: 11px; border-radius: 8px; border: 1px solid #2A3045; background: #171A27; color: #fff; font-size: 14.5px; }
                 textarea { min-height: 90px; font-family: monospace; font-size: 12px; }
                 button, a.btn { display: inline-block; text-decoration: none; padding: 10px 15px; border: 0; border-radius: 8px; background: #00E5FF; color: #051318; font-weight: 700; cursor: pointer; font-size: 13.5px; white-space: nowrap; }
@@ -260,8 +568,12 @@ class PhoneConfigServer(
               </style>
             </head>
             <body>
+              <div class="tabs">
+                <a class="tab" href="/remote">📱 TV Remote</a>
+                <a class="tab active" href="/">⚙ Setup & Addons</a>
+              </div>
               <h2>Nuvio Tank Companion</h2>
-              <div class="sub">Fire OS 5 • v0.5 Remote Cast, Cloud Sync, IPTV & Backup</div>
+              <div class="sub">Fire OS 5 • v0.6 Setup, IPTV EPG, Subtitle Fonts & PIN Backup</div>
               ${if (statusMsg.isNotBlank()) "<div class='msg'>${escapeHtml(statusMsg)}</div>" else ""}
 
               <h3>▶ Play on TV Now (Remote Cast)</h3>
@@ -285,21 +597,35 @@ class PhoneConfigServer(
                 <div style="margin-top:10px"><button type="submit">Save Xtream Login</button></div>
               </form>
 
-              <h3>3. Live TV — M3U Playlist URL</h3>
-              <form method="post">
+              <h3>3. Live TV — M3U Playlist & XMLTV EPG ("Now & Next")</h3>
+              <form method="post" style="margin-bottom:10px">
                 <input type="hidden" name="action" value="save_m3u"/>
-                <input type="text" name="m3u_url" value="${escapeHtml(m3uUrl)}" placeholder="https://.../playlist.m3u8"/>
-                <div style="margin-top:10px"><button type="submit">Save M3U Playlist</button></div>
+                <input type="text" name="m3u_url" value="${escapeHtml(m3uUrl)}" placeholder="M3U URL: https://.../playlist.m3u8"/>
+                <div style="margin-top:8px"><button type="submit">Save M3U Playlist</button></div>
               </form>
+              <form method="post" style="display:inline-block;width:100%">
+                <input type="hidden" name="action" value="save_epg"/>
+                <input type="text" name="epg_url" value="${escapeHtml(epgUrl)}" placeholder="XMLTV EPG URL: https://.../epg.xml or .xml.gz"/>
+                <div style="margin-top:8px"><button type="submit">Save XMLTV EPG</button></div>
+              </form>
+              $xtEpgBtn
 
-              <h3>4. Preferred Audio Language</h3>
+              <h3>4. Custom Subtitle Fonts (.ttf / .otf — e.g. Lexend Deca)</h3>
+              <form method="post" enctype="multipart/form-data" style="display:flex;gap:8px;margin-bottom:10px">
+                <input type="hidden" name="action" value="upload_font"/>
+                <input type="file" name="font_file" accept=".ttf,.otf" required/>
+                <button type="submit">Upload</button>
+              </form>
+              $fontRows
+
+              <h3>5. Preferred Audio Language</h3>
               <form method="post" style="display:flex;gap:10px">
                 <input type="hidden" name="action" value="set_audio_lang"/>
                 <select name="lang">$langOptions</select>
                 <button type="submit">Save</button>
               </form>
 
-              <h3>5. Install Addon Manually</h3>
+              <h3>6. Install Addon Manually</h3>
               <form method="post">
                 <input type="hidden" name="action" value="add_addon"/>
                 <input type="text" name="url" placeholder="https://.../manifest.json or stremio://..." required/>
@@ -309,14 +635,16 @@ class PhoneConfigServer(
               <h3>Installed Addons (${addons.size})</h3>
               $addonRows
 
-              <h3>6. Backup & Restore Settings</h3>
-              <div style="margin-bottom:10px">
-                <a class="btn secondary" href="/backup.json" download="nuvio-tank-backup.json">Download Backup JSON</a>
-              </div>
+              <h3>7. Backup & Restore (Optional AES-GCM PIN Encryption)</h3>
+              <form method="get" action="/backup.json" style="display:flex;gap:8px;margin-bottom:12px">
+                <input type="password" name="pin" placeholder="Optional PIN to encrypt backup (leave blank for plain JSON)"/>
+                <button class="secondary" type="submit">Download Backup</button>
+              </form>
               <form method="post">
                 <input type="hidden" name="action" value="import_backup"/>
-                <textarea name="backup_json" placeholder="Paste previously exported nuvio-tank-backup.json here to restore..."></textarea>
-                <div style="margin-top:8px"><button class="secondary" type="submit">Restore Backup JSON</button></div>
+                <input type="password" name="backup_pin" placeholder="PIN (only if backup is encrypted)" style="margin-bottom:8px"/>
+                <textarea name="backup_json" placeholder="Paste nuvio-tank-backup.json here to restore..."></textarea>
+                <div style="margin-top:8px"><button class="secondary" type="submit">Restore Backup</button></div>
               </form>
             </body>
             </html>

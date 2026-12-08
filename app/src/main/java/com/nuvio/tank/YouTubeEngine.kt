@@ -4,6 +4,8 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.schabi.newpipe.extractor.NewPipe
@@ -216,13 +218,20 @@ object YouTubeEngine {
 
         runCatching {
             ensureInit()
-            val info = StreamInfo.getInfo(ServiceList.YouTube, watchUrl)
-            val title = info.name.orEmpty().ifBlank { "YouTube Video" }
+            val settings = TankStorage.getSettings(context)
+            val (info, deArrowTitle) = coroutineScope {
+                val infoJob = async(Dispatchers.IO) { StreamInfo.getInfo(ServiceList.YouTube, watchUrl) }
+                val titleJob = async(Dispatchers.IO) {
+                    if (settings.enableDeArrow) IntroSkipEngine.fetchDeArrowTitle(vid) else null
+                }
+                infoJob.await() to titleJob.await()
+            }
+            val title = deArrowTitle?.takeIf { it.isNotBlank() }
+                ?: info.name.orEmpty().ifBlank { "YouTube Video" }
             val channelName = info.uploaderName.orEmpty()
             val thumb = info.thumbnails.maxByOrNull { it.width }?.url
                 ?: "https://i.ytimg.com/vi/$vid/hqdefault.jpg"
             val isLive = info.streamType == StreamType.LIVE_STREAM
-            val settings = TankStorage.getSettings(context)
             val resultStreams = mutableListOf<StreamItem>()
 
             // 1. Live HLS stream

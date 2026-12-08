@@ -41,6 +41,7 @@ class DetailActivity : AppCompatActivity() {
     private var contentRelease: String = ""
     private var trailerYtId: String? = null
     private var contentGenres: List<String> = emptyList()
+    private var expectedRuntimeMs: Long = 0L
 
     private lateinit var titleTv: TextView
     private lateinit var metaBadgesRow: LinearLayout
@@ -199,8 +200,8 @@ class DetailActivity : AppCompatActivity() {
             ).apply { rightMargin = UiHelpers.dp(context, 8) }
             setOnClickListener {
                 when {
-                    visibleStreams.isNotEmpty() -> launchStream(visibleStreams, 0)
-                    allStreams.isNotEmpty() -> launchStream(allStreams, 0)
+                    visibleStreams.isNotEmpty() -> launchBestWithPreflight(visibleStreams)
+                    allStreams.isNotEmpty() -> launchBestWithPreflight(allStreams)
                     isFetchingStreams -> {
                         pendingAutoPlay = true
                         text = "Starting when ready..."
@@ -509,6 +510,7 @@ class DetailActivity : AppCompatActivity() {
                 contentName = detail.meta.name
                 contentRelease = detail.meta.releaseInfo
                 contentGenres = detail.meta.genres
+                expectedRuntimeMs = AddonEngine.parseRuntimeMs(detail.meta.runtime)
                 trailerYtId = detail.meta.trailerYtId
                 if (!trailerYtId.isNullOrBlank()) {
                     trailerBtn.visibility = View.VISIBLE
@@ -656,7 +658,7 @@ class DetailActivity : AppCompatActivity() {
                 updateQuickPlayLabel()
                 val targetList = visibleStreams.ifEmpty { allStreams }
                 if (targetList.isNotEmpty()) {
-                    launchStream(targetList, 0)
+                    launchBestWithPreflight(targetList)
                 } else {
                     UiHelpers.showQuickToast(this@DetailActivity, "No playable streams found")
                 }
@@ -696,6 +698,21 @@ class DetailActivity : AppCompatActivity() {
                     .putExtra("isLiveTv", resolved.isLive)
                     .putExtra("streamIndex", 0)
             )
+        }
+    }
+
+    private fun launchBestWithPreflight(streamList: List<StreamItem>) {
+        if (streamList.size <= 1) {
+            launchStream(streamList, 0)
+            return
+        }
+        UiHelpers.showQuickToast(this, "Checking top streams...")
+        scope.launch {
+            val bestIdx = AddonEngine.probeFirstAliveStreamIndex(streamList, maxCandidates = 3)
+            if (bestIdx > 0) {
+                UiHelpers.showQuickToast(this@DetailActivity, "Skipped dead link — starting stream #${bestIdx + 1}")
+            }
+            launchStream(streamList, bestIdx)
         }
     }
 
@@ -783,6 +800,7 @@ class DetailActivity : AppCompatActivity() {
                 .putExtra("episode", ep?.episode ?: 0)
                 .putExtra("episodeTitle", ep?.title ?: "")
                 .putExtra("resumePosMs", savedPos)
+                .putExtra("expectedRuntimeMs", expectedRuntimeMs)
                 .putExtra("streamIndex", index)
         )
     }
@@ -922,6 +940,9 @@ class DetailActivity : AppCompatActivity() {
                 holder.badgeRow.addView(tv)
             }
 
+            if (s.isLastUsed) {
+                addTag("★ Last Used", ThemeColors.ACCENT_DIM, ThemeColors.ACCENT)
+            }
             if (s.tankFriendly) {
                 addTag("✓ Tank OK", ThemeColors.BADGE_GOOD, ThemeColors.BADGE_GOOD_TEXT)
             } else {
@@ -929,6 +950,14 @@ class DetailActivity : AppCompatActivity() {
                     "⚠ ${s.compatNote.ifBlank { "Heavy" }}",
                     ThemeColors.BADGE_WARN,
                     ThemeColors.BADGE_WARN_TEXT
+                )
+            }
+            if (s.trashTier.isNotBlank()) {
+                val warn = s.trashTier.startsWith("⚠")
+                addTag(
+                    s.trashTier,
+                    if (warn) ThemeColors.DANGER else ThemeColors.BADGE_INFO,
+                    if (warn) Color.WHITE else ThemeColors.BADGE_INFO_TEXT
                 )
             }
             if (s.languageBadge.isNotBlank()) {

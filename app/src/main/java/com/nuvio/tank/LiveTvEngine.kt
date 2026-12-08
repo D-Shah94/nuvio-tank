@@ -6,16 +6,24 @@ import android.util.JsonToken
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.Request
+import org.xmlpull.v1.XmlPullParser
+import org.xmlpull.v1.XmlPullParserFactory
+import java.io.BufferedInputStream
 import java.io.BufferedReader
+import java.io.InputStream
 import java.io.InputStreamReader
 import java.net.URLDecoder
 import java.net.URLEncoder
+import java.util.Calendar
+import java.util.TimeZone
+import java.util.zip.GZIPInputStream
 
 data class LiveChannel(
     val name: String,
     val group: String,
     val url: String,
     val logo: String? = null,
+    val tvgId: String = "",
     val headers: Map<String, String> = emptyMap(),
     val addonBaseUrl: String? = null,
     val addonType: String? = null,
@@ -35,20 +43,224 @@ data class LiveTvLoadResult(
     val errorMessage: String? = null
 )
 
+data class EpgProgramme(
+    val title: String,
+    val startMs: Long,
+    val endMs: Long
+)
+
+data class EpgNowNext(
+    val now: EpgProgramme? = null,
+    val next: EpgProgramme? = null
+)
+
 object LiveTvEngine {
     private const val MAX_CHANNELS = 3000
     private const val MAX_LINE_CHARS = 8192
-    private const val MAX_RAW_LINE_SCAN = 65_536 // Abort if a single line has >64 KB with no newline
+    private const val MAX_RAW_LINE_SCAN = 65_536
+    private const val EPG_CACHE_TTL_MS = 30L * 60_000L
+    private const val MAX_EPG_PROGRAMMES = 12_000
 
     private var cachedKey: String = ""
     private var cachedChannels: List<LiveChannel> = emptyList()
 
+    // Lightweight in-memory XMLTV window cache ([now - 15m, now + 4h] only)
+    @Volatile
+    private var cachedEpgUrl: String = ""
+    @Volatile
+    private var epgLoadedAtMs: Long = 0L
+    @Volatile
+    private var epgByChannelId: Map<String, List<EpgProgramme>> = emptyMap()
+    @Volatile
+    private var epgNameToId: Map<String, String> = emptyMap()
+
     fun clearCache() {
         cachedKey = ""
         cachedChannels = emptyList()
+        cachedEpgUrl = ""
+        epgLoadedAtMs = 0L
+        epgByChannelId = emptyMap()
+        epgNameToId = emptyMap()
     }
 
     private fun compact(value: String): String = String(value.toCharArray())
+
+    private fun normalizeName(raw: String): String =
+        raw.lowercase().replace(Regex("[^a-z0-9]"), "")
+
+    fun getNowNext(channel: LiveChannel): EpgNowNext {
+        if (epgByChannelId.isEmpty()) return EpgNowNext()
+        val nowMs = System.currentTimeMillis()
+        val idCandidates = buildList {
+            if (channel.tvgId.isNotBlank()) add(channel.tvgId.trim().lowercase())
+            val normName = normalizeName(channel.name)
+            epgNameToId[normName]?.let { add(it) }
+            add(normName)
+        }
+
+        val progs = idCandidates.firstNotNullOfOrNull { epgByChannelId[it] } ?: return EpgNowNext()
+        val current = progs.firstOrNull { nowMs in it.startMs until it.endMs }
+        val upcoming = progs.firstOrNull { it.startMs >= (current?.endMs ?: nowMs) }
+        return EpgNowNext(current, upcoming)
+    }
+
+    suspend fun loadEpgIfConfigured(
+        context: Context,
+        forceRefresh: Boolean = false
+    ): Int = withContext(Dispatchers.IO) {
+        val epgUrl = TankStorage.getEpgUrl(context).trim()
+        if (epgUrl.isBlank() || (!epgUrl.startsWith("http://", true) && !epgUrl.startsWith("https://", true))) {
+            return@withContext 0
+        }
+
+        val now = System.currentTimeMillis()
+        if (!forceRefresh && epgUrl == cachedEpgUrl &&
+            epgByChannelId.isNotEmpty() && (now - epgLoadedAtMs) < EPG_CACHE_TTL_MS
+        ) {
+            return@withContext epgByChannelId.size
+        }
+
+        val windowStart = now - (15L * 60_000L)
+        val windowEnd = now + (4L * 3_600_000L)
+
+        val nameMap = HashMap<String, String>()
+        val progMap = HashMap<String, MutableList<EpgProgramme>>()
+        var totalProgs = 0
+
+        runCatching {
+            val req = Request.Builder()
+                .url(epgUrl)
+                .header("User-Agent", "NuvioTank/0.6")
+                .build()
+
+            NetworkClient.httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use
+                val rawBody = resp.body?.byteStream() ?: return@use
+                val buffered = BufferedInputStream(rawBody, 16 * 1024)
+                val inputStream: InputStream = if (isGzipStream(buffered, epgUrl, resp.header("Content-Type"))) {
+                    GZIPInputStream(buffered, 16 * 1024)
+                } else {
+                    buffered
+                }
+
+                inputStream.use { xmlStream ->
+                    val factory = XmlPullParserFactory.newInstance().apply { isNamespaceAware = false }
+                    val parser = factory.newPullParser()
+                    parser.setInput(xmlStream, "UTF-8")
+
+                    var curChannelId = ""
+                    var curProgChannel = ""
+                    var curProgStart = -1L
+                    var curProgEnd = -1L
+                    var curProgTitle = ""
+                    var inValidProg = false
+
+                    var event = parser.eventType
+                    while (event != XmlPullParser.END_DOCUMENT && totalProgs < MAX_EPG_PROGRAMMES) {
+                        when (event) {
+                            XmlPullParser.START_TAG -> {
+                                when (parser.name) {
+                                    "channel" -> {
+                                        curChannelId = parser.getAttributeValue(null, "id").orEmpty().trim().lowercase()
+                                    }
+                                    "display-name" -> {
+                                        if (curChannelId.isNotBlank()) {
+                                            val dn = runCatching { parser.nextText() }.getOrDefault("")
+                                            val norm = normalizeName(dn)
+                                            if (norm.isNotBlank() && !nameMap.containsKey(norm)) {
+                                                nameMap[compact(norm)] = compact(curChannelId)
+                                            }
+                                        }
+                                    }
+                                    "programme" -> {
+                                        val ch = parser.getAttributeValue(null, "channel").orEmpty().trim().lowercase()
+                                        val st = parseXmltvTimeMs(parser.getAttributeValue(null, "start"))
+                                        val sp = parseXmltvTimeMs(parser.getAttributeValue(null, "stop"))
+                                        // Discard anything outside [now - 15m, now + 4h] immediately
+                                        inValidProg = ch.isNotBlank() && st > 0L && sp > st &&
+                                            sp >= windowStart && st <= windowEnd
+                                        if (inValidProg) {
+                                            curProgChannel = ch
+                                            curProgStart = st
+                                            curProgEnd = sp
+                                            curProgTitle = ""
+                                        }
+                                    }
+                                    "title" -> {
+                                        if (inValidProg && curProgTitle.isEmpty()) {
+                                            curProgTitle = runCatching { parser.nextText().trim() }.getOrDefault("")
+                                        }
+                                    }
+                                }
+                            }
+                            XmlPullParser.END_TAG -> {
+                                when (parser.name) {
+                                    "channel" -> curChannelId = ""
+                                    "programme" -> {
+                                        if (inValidProg && curProgTitle.isNotBlank()) {
+                                            val list = progMap.getOrPut(compact(curProgChannel)) { ArrayList(4) }
+                                            if (list.size < 6) {
+                                                list.add(EpgProgramme(compact(curProgTitle), curProgStart, curProgEnd))
+                                                totalProgs++
+                                            }
+                                        }
+                                        inValidProg = false
+                                    }
+                                }
+                            }
+                        }
+                        event = parser.next()
+                    }
+                }
+            }
+        }
+
+        progMap.values.forEach { it.sortBy { p -> p.startMs } }
+        cachedEpgUrl = epgUrl
+        epgLoadedAtMs = System.currentTimeMillis()
+        epgByChannelId = progMap
+        epgNameToId = nameMap
+        progMap.size
+    }
+
+    private fun isGzipStream(stream: BufferedInputStream, url: String, contentType: String?): Boolean {
+        stream.mark(4)
+        val b0 = stream.read()
+        val b1 = stream.read()
+        stream.reset()
+        if (b0 == 0x1f && b1 == 0x8b) return true
+        val ct = contentType.orEmpty().lowercase()
+        return url.lowercase().endsWith(".gz") || ct.contains("gzip")
+    }
+
+    /**
+     * Fast zero-allocation XMLTV timestamp parser (handles "20261208183000 +0000" and "20261208183000").
+     */
+    private fun parseXmltvTimeMs(raw: String?): Long {
+        if (raw.isNullOrBlank() || raw.length < 14) return -1L
+        val year = raw.substring(0, 4).toIntOrNull() ?: return -1L
+        val month = raw.substring(4, 6).toIntOrNull() ?: return -1L
+        val day = raw.substring(6, 8).toIntOrNull() ?: return -1L
+        val hour = raw.substring(8, 10).toIntOrNull() ?: return -1L
+        val min = raw.substring(10, 12).toIntOrNull() ?: return -1L
+        val sec = raw.substring(12, 14).toIntOrNull() ?: 0
+
+        val cal = Calendar.getInstance(TimeZone.getTimeZone("UTC"))
+        cal.clear()
+        cal.set(year, (month - 1).coerceIn(0, 11), day, hour, min, sec)
+        var utcMs = cal.timeInMillis
+
+        // Apply optional timezone offset (+HHMM / -HHMM)
+        val tzIdx = raw.indexOfAny(charArrayOf('+', '-'), startIndex = 14)
+        if (tzIdx >= 14 && tzIdx + 5 <= raw.length) {
+            val sign = if (raw[tzIdx] == '-') -1 else 1
+            val offH = raw.substring(tzIdx + 1, tzIdx + 3).toIntOrNull() ?: 0
+            val offM = raw.substring(tzIdx + 3, tzIdx + 5).toIntOrNull() ?: 0
+            val offsetMs = sign * ((offH * 60L + offM) * 60_000L)
+            utcMs -= offsetMs
+        }
+        return utcMs
+    }
 
     suspend fun loadChannels(
         context: Context,
@@ -73,18 +285,16 @@ object LiveTvEngine {
         val parsed = mutableListOf<LiveChannel>()
         val errors = mutableListOf<String>()
 
-        // 1. Xtream Codes Fast Streaming JSON API (loads only Live TV channels, ~10x faster than huge M3U dumps)
         if (xtream != null && xtream.isValid) {
             loadXtreamLiveChannels(xtream, parsed)?.let { errors.add(it) }
         }
 
-        // 2. User's M3U Playlist (if configured)
         if (m3uUrl.isNotBlank() && parsed.size < MAX_CHANNELS) {
             if (!m3uUrl.startsWith("http://", true) && !m3uUrl.startsWith("https://", true)) {
                 errors.add("M3U URL must start with http:// or https://")
             } else {
                 try {
-                    val req = Request.Builder().url(m3uUrl).header("User-Agent", "NuvioTank/0.5").build()
+                    val req = Request.Builder().url(m3uUrl).header("User-Agent", "NuvioTank/0.6").build()
                     NetworkClient.httpClient.newCall(req).execute().use { resp ->
                         if (!resp.isSuccessful) {
                             errors.add("M3U server returned HTTP ${resp.code}")
@@ -113,7 +323,6 @@ object LiveTvEngine {
             }
         }
 
-        // 3. Installed Stremio Live TV ("tv" / "channel") addon catalogs
         for ((addon, cat) in tvAddons) {
             if (parsed.size >= MAX_CHANNELS) break
             runCatching {
@@ -145,9 +354,6 @@ object LiveTvEngine {
         }
     }
 
-    /**
-     * Streams Xtream Codes JSON via android.util.JsonReader (~8 KB memory footprint even on 20k-channel providers).
-     */
     private fun loadXtreamLiveChannels(
         xtream: XtreamConfig,
         out: MutableList<LiveChannel>
@@ -156,11 +362,10 @@ object LiveTvEngine {
         val encUser = URLEncoder.encode(xtream.username.trim(), "UTF-8")
         val encPass = URLEncoder.encode(xtream.password.trim(), "UTF-8")
 
-        // Step A: Category ID -> Name map
         val categories = HashMap<String, String>()
         runCatching {
             val catUrl = "$base/player_api.php?username=$encUser&password=$encPass&action=get_live_categories"
-            val req = Request.Builder().url(catUrl).header("User-Agent", "NuvioTank/0.5").build()
+            val req = Request.Builder().url(catUrl).header("User-Agent", "NuvioTank/0.6").build()
             NetworkClient.httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@use
                 val stream = resp.body?.byteStream() ?: return@use
@@ -193,10 +398,9 @@ object LiveTvEngine {
             }
         }
 
-        // Step B: Stream live channels array one object at a time
         return try {
             val streamsUrl = "$base/player_api.php?username=$encUser&password=$encPass&action=get_live_streams"
-            val req = Request.Builder().url(streamsUrl).header("User-Agent", "NuvioTank/0.5").build()
+            val req = Request.Builder().url(streamsUrl).header("User-Agent", "NuvioTank/0.6").build()
             NetworkClient.httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return "Xtream server returned HTTP ${resp.code}"
                 val stream = resp.body?.byteStream() ?: return "Empty Xtream response"
@@ -215,6 +419,7 @@ object LiveTvEngine {
                         var streamId = ""
                         var categoryId = ""
                         var logo = ""
+                        var epgId = ""
                         reader.beginObject()
                         while (reader.hasNext()) {
                             when (reader.nextName()) {
@@ -222,6 +427,7 @@ object LiveTvEngine {
                                 "stream_id" -> streamId = readScalarAsString(reader)
                                 "category_id" -> categoryId = readScalarAsString(reader)
                                 "stream_icon" -> logo = readScalarAsString(reader)
+                                "epg_channel_id" -> epgId = readScalarAsString(reader)
                                 else -> reader.skipValue()
                             }
                         }
@@ -237,12 +443,12 @@ object LiveTvEngine {
                                     name = cleanName,
                                     group = group,
                                     url = playUrl,
-                                    logo = cleanLogo
+                                    logo = cleanLogo,
+                                    tvgId = compact(epgId.trim())
                                 )
                             )
                         }
                     }
-                    // Do not exhaust remaining array if capped; closing stream terminates cleanly
                 }
                 null
             }
@@ -277,10 +483,12 @@ object LiveTvEngine {
     ) {
         val groupRegex = Regex("""group-title="([^"]*)"""")
         val logoRegex = Regex("""tvg-logo="([^"]*)"""")
+        val tvgIdRegex = Regex("""tvg-id="([^"]*)"""")
 
         var pendingName = ""
         var pendingGroup = "General"
         var pendingLogo: String? = null
+        var pendingTvgId = ""
         var pendingHeaders = LinkedHashMap<String, String>()
         var linesRead = 0
 
@@ -288,7 +496,6 @@ object LiveTvEngine {
             val line = readBoundedLine(reader) ?: break
             linesRead++
 
-            // Guard against raw binary MPEG-TS stream pasted as an M3U URL
             if (linesRead <= 3 && line.indexOf('\u0000') >= 0) {
                 out.add(LiveChannel("Direct Live Stream", "Direct Stream", sourceUrl))
                 return
@@ -297,7 +504,6 @@ object LiveTvEngine {
             val trimmed = line.trim()
             if (trimmed.isEmpty()) continue
 
-            // Detect direct single-channel HLS master/media playlist
             if (linesRead <= 12 &&
                 (trimmed.startsWith("#EXT-X-STREAM-INF", true) ||
                     trimmed.startsWith("#EXT-X-TARGETDURATION", true))
@@ -313,6 +519,8 @@ object LiveTvEngine {
                     pendingGroup = compact(g.ifBlank { "General" })
                     val l = logoRegex.find(trimmed)?.groupValues?.get(1)?.trim().orEmpty()
                     pendingLogo = if (l.startsWith("http", true)) compact(l) else null
+                    val tid = tvgIdRegex.find(trimmed)?.groupValues?.get(1)?.trim().orEmpty()
+                    pendingTvgId = compact(tid)
                     val n = trimmed.substringAfterLast(",", "").trim()
                     pendingName = compact(n.ifBlank { "Channel ${out.size + 1}" })
                 }
@@ -350,11 +558,13 @@ object LiveTvEngine {
                             group = pendingGroup,
                             url = compact(cleanUrl),
                             logo = pendingLogo,
+                            tvgId = pendingTvgId,
                             headers = mergedHeaders
                         )
                     )
                     pendingName = ""
                     pendingLogo = null
+                    pendingTvgId = ""
                     pendingHeaders = LinkedHashMap()
                 }
             }
@@ -396,7 +606,7 @@ object LiveTvEngine {
         var scanned = 0
         while (ch != -1 && ch != '\n'.code) {
             scanned++
-            if (scanned > MAX_RAW_LINE_SCAN) return null // Abort huge newline-less/binary payload
+            if (scanned > MAX_RAW_LINE_SCAN) return null
             if (ch != '\r'.code && sb.length < MAX_LINE_CHARS) {
                 sb.append(ch.toChar())
             }

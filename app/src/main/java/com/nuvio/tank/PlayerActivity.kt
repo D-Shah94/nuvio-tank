@@ -45,7 +45,10 @@ import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
 import androidx.media3.extractor.DefaultExtractorsFactory
+import java.io.File
+import kotlin.math.roundToLong
 import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
@@ -58,7 +61,7 @@ import kotlinx.coroutines.launch
 import kotlin.math.pow
 
 @OptIn(UnstableApi::class)
-class PlayerActivity : AppCompatActivity() {
+class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
 
     private enum class MenuPage {
         ROOT, SUBTITLES, SUBTITLE_STYLE, AUDIO, VOLUME, ASPECT, SPEED, STREAMS, CHANNELS, SLEEP_TIMER, RELATED_YT
@@ -68,6 +71,9 @@ class PlayerActivity : AppCompatActivity() {
     private var player: ExoPlayer? = null
     private lateinit var playerView: PlayerView
     private var mediaSourceFactory: DefaultMediaSourceFactory? = null
+    private var bandwidthMeter: DefaultBandwidthMeter? = null
+    @Volatile
+    private var cachedRemoteState = RemotePlayerState()
 
     // Lazy AudioFlinger DSP effects (only instantiated when actively needed)
     private var activeAudioSessionId = C.AUDIO_SESSION_ID_UNSET
@@ -129,9 +135,16 @@ class PlayerActivity : AppCompatActivity() {
     private val skippedSegmentIds = HashSet<String>()
     private var activeManualSkipSegment: SkipSegment? = null
 
-    // External Subtitle Sync Offset state (-5000ms..+5000ms, 650ms debounced reload)
+    // External Subtitle Sync Offset & "Sync by Ear" state (-15000ms..+15000ms, 650ms debounced reload)
     private var subtitleOffsetMs = 0L
+    private var syncEarHeardMs = -1L
+    private var syncEarSawMs = -1L
     private var subtitleShiftDebounceJob: Job? = null
+
+    // Duration Mismatch Guard & 7-Day Last Working Link tracking
+    private var expectedRuntimeMs = 0L
+    private var durationGuardChecked = false
+    private var savedLastStreamForCurrent = false
 
     // Sleep Timer state
     private var sleepDeadlineMs = 0L
@@ -178,8 +191,71 @@ class PlayerActivity : AppCompatActivity() {
             finish()
             return
         }
+        PlayerRemoteBus.registerPlayer(this)
         startProgressTicker()
         startSkipAndSleepLoop()
+    }
+
+    // --- Phone Companion /remote Controller ---
+
+    override fun onRemotePlayPause() = runOnUiThread {
+        val exo = player ?: return@runOnUiThread
+        exo.playWhenReady = !exo.playWhenReady
+        showSeekBarTransient()
+        refreshRemoteStateSnapshot()
+    }
+
+    override fun onRemoteSeekDelta(deltaMs: Long) = runOnUiThread {
+        val exo = player ?: return@runOnUiThread
+        if (isLiveTv || !exo.isCurrentMediaItemSeekable) return@runOnUiThread
+        val dur = exo.duration.coerceAtLeast(0L)
+        exo.seekTo((exo.currentPosition + deltaMs).coerceIn(0L, dur))
+        showSeekBarTransient()
+        refreshRemoteStateSnapshot()
+    }
+
+    override fun onRemoteSetVolume(percent: Int) = runOnUiThread {
+        appVolumePercent = percent.coerceIn(0, 200)
+        if (appVolumePercent > 0) preMuteVolume = appVolumePercent
+        applySoftwareVolume()
+        showVolumeHud()
+        refreshRemoteStateSnapshot()
+    }
+
+    override fun onRemoteToggleMute() = runOnUiThread {
+        toggleMute()
+        refreshRemoteStateSnapshot()
+    }
+
+    override fun onRemoteZapChannel(delta: Int) = runOnUiThread {
+        if (!isLiveTv || liveChannels.size <= 1) return@runOnUiThread
+        val next = (currentLiveChannelIdx + delta + liveChannels.size) % liveChannels.size
+        switchLiveChannel(next)
+    }
+
+    override fun getRemoteState(): RemotePlayerState = cachedRemoteState
+
+    private fun refreshRemoteStateSnapshot() {
+        val exo = player
+        val posText = if (isLiveTv) {
+            val nowShow = liveChannels.getOrNull(currentLiveChannelIdx)
+                ?.let { LiveTvEngine.getNowNext(it).now?.title }
+            if (!nowShow.isNullOrBlank()) "LIVE • $nowShow" else "LIVE"
+        } else if (exo != null) {
+            val dur = exo.duration.coerceAtLeast(0L)
+            val pos = exo.currentPosition.coerceAtLeast(0L)
+            "${UiHelpers.formatDurationMs(pos)} / ${if (dur > 0) UiHelpers.formatDurationMs(dur) else "--:--"}"
+        } else ""
+
+        cachedRemoteState = RemotePlayerState(
+            active = exo != null,
+            title = displayTitle,
+            isPlaying = exo?.playWhenReady == true,
+            isLiveTv = isLiveTv,
+            volumePercent = appVolumePercent,
+            positionText = posText,
+            canZapChannels = isLiveTv && liveChannels.size > 1
+        )
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -205,6 +281,7 @@ class PlayerActivity : AppCompatActivity() {
         episodeNum = srcIntent.getIntExtra("episode", 0)
         episodeTitle = srcIntent.getStringExtra("episodeTitle") ?: ""
         resumePosMs = srcIntent.getLongExtra("resumePosMs", 0L)
+        expectedRuntimeMs = srcIntent.getLongExtra("expectedRuntimeMs", 0L)
         isLiveTv = srcIntent.getBooleanExtra("isLiveTv", false) || contentType == "live"
         currentStreamIdx = srcIntent.getIntExtra("streamIndex", 0)
 
@@ -234,6 +311,13 @@ class PlayerActivity : AppCompatActivity() {
 
         if (streams.isEmpty()) return false
 
+        if (isLiveTv) {
+            liveChannels.getOrNull(currentLiveChannelIdx)?.let { ch ->
+                LiveTvEngine.getNowNext(ch).now?.title?.let { nowTitle ->
+                    displayTitle = "LIVE  •  ${ch.name}  —  $nowTitle"
+                }
+            }
+        }
         titleText.text = displayTitle
         updateHintText()
         updateTopBarVisibility()
@@ -244,6 +328,8 @@ class PlayerActivity : AppCompatActivity() {
         skipSegmentBanner.visibility = View.GONE
         nextEpBanner.visibility = View.GONE
         subtitleOffsetMs = 0L
+        syncEarHeardMs = -1L
+        syncEarSawMs = -1L
 
         if (!isLiveTv && contentType != "youtube" && externalSubs.isEmpty()) {
             fetchExternalSubtitlesAsync()
@@ -745,6 +831,10 @@ class PlayerActivity : AppCompatActivity() {
         autoSubApplied = false
         activeExternalSub = null
         subtitleOffsetMs = 0L
+        syncEarHeardMs = -1L
+        syncEarSawMs = -1L
+        durationGuardChecked = false
+        savedLastStreamForCurrent = false
 
         releasePlayerOnly()
 
@@ -813,10 +903,14 @@ class PlayerActivity : AppCompatActivity() {
             .setPrioritizeTimeOverSizeThresholds(false)
             .build()
 
+        val bwMeter = DefaultBandwidthMeter.Builder(this).build()
+        bandwidthMeter = bwMeter
+
         val exo = ExoPlayer.Builder(this, renderersFactory)
             .setTrackSelector(trackSelector)
             .setMediaSourceFactory(msFactory)
             .setLoadControl(loadControl)
+            .setBandwidthMeter(bwMeter)
             .build()
 
         exo.addAnalyticsListener(object : AnalyticsListener {
@@ -926,6 +1020,30 @@ class PlayerActivity : AppCompatActivity() {
                 if (state == Player.STATE_READY) {
                     failoverAttempts = 0
                     applySoftwareVolume()
+                    if (!savedLastStreamForCurrent && !isLiveTv && contentType != "youtube") {
+                        savedLastStreamForCurrent = true
+                        streams.getOrNull(currentStreamIdx)?.let { curS ->
+                            TankStorage.saveLastWorkingStream(
+                                this@PlayerActivity,
+                                videoId,
+                                AddonEngine.streamFingerprint(curS)
+                            )
+                        }
+                    }
+                    if (!durationGuardChecked && !isLiveTv && expectedRuntimeMs > 10L * 60_000L && exo.duration > 60_000L) {
+                        durationGuardChecked = true
+                        val diffRatio = kotlin.math.abs(exo.duration - expectedRuntimeMs).toDouble() / expectedRuntimeMs.toDouble()
+                        val threshold = if (contentType == "series") 0.25 else 0.12
+                        if (diffRatio > threshold) {
+                            val actualMin = exo.duration / 60_000L
+                            val expectMin = expectedRuntimeMs / 60_000L
+                            UiHelpers.showQuickToast(
+                                this@PlayerActivity,
+                                "⚠ Duration mismatch: file is ${actualMin}m vs expected ${expectMin}m (press ☰ to switch stream)",
+                                long = true
+                            )
+                        }
+                    }
                     if (showStats) updateStatsOverlay()
                 } else if (state == Player.STATE_ENDED) {
                     saveProgressNow(pushToCloud = true)
@@ -935,6 +1053,7 @@ class PlayerActivity : AppCompatActivity() {
                     }
                 }
                 if (seekBarVisible) updateSeekBarUi()
+                refreshRemoteStateSnapshot()
             }
         })
 
@@ -1043,6 +1162,20 @@ class PlayerActivity : AppCompatActivity() {
     private fun formatOffsetSec(ms: Long): String {
         val sec = ms / 1000.0
         return if (ms > 0) String.format("+%.2fs", sec) else String.format("%.2fs", sec)
+    }
+
+    private fun applySyncByEarDelta() {
+        val rawDelta = syncEarHeardMs - syncEarSawMs
+        syncEarHeardMs = -1L
+        syncEarSawMs = -1L
+        val rounded = ((rawDelta / 50.0).roundToLong() * 50L)
+        if (kotlin.math.abs(rounded) in 100L..15_000L) {
+            subtitleOffsetMs = (subtitleOffsetMs + rounded).coerceIn(-15_000L, 15_000L)
+            UiHelpers.showQuickToast(this, "Sync by Ear: shifting subtitles ${formatOffsetSec(subtitleOffsetMs)}")
+            scheduleExternalSubtitleShiftReload()
+        } else {
+            UiHelpers.showQuickToast(this, "Sync by Ear ignored (gap must be 0.1s–15s)")
+        }
     }
 
     // =========================================================================
@@ -1367,7 +1500,15 @@ class PlayerActivity : AppCompatActivity() {
             1 -> CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW
             else -> CaptionStyleCompat.EDGE_TYPE_NONE
         }
-        val typeface = if (s.subtitleBold) Typeface.DEFAULT_BOLD else Typeface.SANS_SERIF
+        val customFile = TankStorage.getCustomFontFile(this, s.customSubtitleFont)
+        val typeface = if (customFile != null) {
+            runCatching {
+                val base = Typeface.createFromFile(customFile)
+                if (s.subtitleBold) Typeface.create(base, Typeface.BOLD) else base
+            }.getOrElse { if (s.subtitleBold) Typeface.DEFAULT_BOLD else Typeface.SANS_SERIF }
+        } else {
+            if (s.subtitleBold) Typeface.DEFAULT_BOLD else Typeface.SANS_SERIF
+        }
         val bottomFrac = when (s.subtitleBottomMarginLevel) {
             0 -> 0.05f
             2 -> 0.13f
@@ -1425,6 +1566,7 @@ class PlayerActivity : AppCompatActivity() {
                 delay(1000L)
                 evaluateSkipSegments()
                 evaluateSleepTimer()
+                refreshRemoteStateSnapshot()
             }
         }
     }
@@ -1734,6 +1876,21 @@ class PlayerActivity : AppCompatActivity() {
                         renderMenuPage(MenuPage.SUBTITLE_STYLE, preserveFocusKey = key)
                     }
                 }
+                val customFonts = TankStorage.listCustomFonts(this)
+                if (customFonts.isNotEmpty()) {
+                    addSection("Subtitle Font")
+                    val allFonts = listOf("") + customFonts
+                    allFonts.forEach { fname ->
+                        val sel = s.customSubtitleFont == fname
+                        val lbl = fname.ifBlank { "System Default" }
+                        val key = "sub_font_${fname.hashCode()}"
+                        addBtn(key, if (sel) "✓ $lbl" else lbl, highlight = sel) {
+                            TankStorage.updateSettings(this) { it.copy(customSubtitleFont = fname) }
+                            applySubtitleStyle()
+                            renderMenuPage(MenuPage.SUBTITLE_STYLE, preserveFocusKey = key)
+                        }
+                    }
+                }
                 addSection("Weight & Position")
                 addBtn("sub_bold", "Bold Captions: ${if (s.subtitleBold) "ON" else "OFF"}", highlight = s.subtitleBold) {
                     TankStorage.updateSettings(this) { it.copy(subtitleBold = !it.subtitleBold) }
@@ -1897,22 +2054,46 @@ class PlayerActivity : AppCompatActivity() {
                     renderMenuPage(MenuPage.SUBTITLE_STYLE)
                 }
 
-                // Real-time debounced external subtitle timing adjustment
+                // Real-time debounced external subtitle timing + "Sync by Ear"
                 if (activeExternalSub != null) {
                     addSection("External Subtitle Timing: ${formatOffsetSec(subtitleOffsetMs)}")
                     addBtn("sync_minus", "-0.25s  (Show Earlier)") {
-                        subtitleOffsetMs = (subtitleOffsetMs - 250L).coerceAtLeast(-5000L)
+                        subtitleOffsetMs = (subtitleOffsetMs - 250L).coerceAtLeast(-15_000L)
                         scheduleExternalSubtitleShiftReload()
                         renderMenuPage(MenuPage.SUBTITLES, preserveFocusKey = "sync_minus")
                     }
                     addBtn("sync_plus", "+0.25s  (Show Later)") {
-                        subtitleOffsetMs = (subtitleOffsetMs + 250L).coerceAtMost(5000L)
+                        subtitleOffsetMs = (subtitleOffsetMs + 250L).coerceAtMost(15_000L)
                         scheduleExternalSubtitleShiftReload()
                         renderMenuPage(MenuPage.SUBTITLES, preserveFocusKey = "sync_plus")
+                    }
+                    val heardLabel = if (syncEarHeardMs >= 0L) "👂 Heard Line ✓ (Tap Saw Text next)" else "👂 Sync by Ear: Mark Heard Line"
+                    addBtn("sync_heard", heardLabel, highlight = syncEarHeardMs >= 0L) {
+                        val pos = player?.currentPosition ?: return@addBtn
+                        syncEarHeardMs = pos
+                        if (syncEarSawMs >= 0L) {
+                            applySyncByEarDelta()
+                        } else {
+                            UiHelpers.showQuickToast(this, "Marked Heard — now tap 'Saw Text' when caption appears")
+                        }
+                        renderMenuPage(MenuPage.SUBTITLES, preserveFocusKey = "sync_saw")
+                    }
+                    val sawLabel = if (syncEarSawMs >= 0L) "👁 Saw Text ✓ (Tap Heard Line next)" else "👁 Sync by Ear: Mark Saw Text"
+                    addBtn("sync_saw", sawLabel, highlight = syncEarSawMs >= 0L) {
+                        val pos = player?.currentPosition ?: return@addBtn
+                        syncEarSawMs = pos
+                        if (syncEarHeardMs >= 0L) {
+                            applySyncByEarDelta()
+                        } else {
+                            UiHelpers.showQuickToast(this, "Marked Saw — now tap 'Heard Line' when actor speaks")
+                        }
+                        renderMenuPage(MenuPage.SUBTITLES, preserveFocusKey = "sync_heard")
                     }
                     if (subtitleOffsetMs != 0L) {
                         addBtn("sync_reset", "Reset Timing (0.00s)") {
                             subtitleOffsetMs = 0L
+                            syncEarHeardMs = -1L
+                            syncEarSawMs = -1L
                             scheduleExternalSubtitleShiftReload()
                             renderMenuPage(MenuPage.SUBTITLES, preserveFocusKey = "sync_reset")
                         }
@@ -2017,8 +2198,10 @@ class PlayerActivity : AppCompatActivity() {
                 addBtn("back", "← Back") { renderMenuPage(MenuPage.ROOT) }
                 liveChannels.take(80).forEachIndexed { idx, ch ->
                     val active = idx == currentLiveChannelIdx
-                    val label = if (active) "✓ ${ch.name}" else ch.name
-                    addBtn("ch_$idx", label, highlight = active, preferFocus = active) {
+                    val nowTitle = LiveTvEngine.getNowNext(ch).now?.title
+                    val baseLabel = if (!nowTitle.isNullOrBlank()) "${ch.name}  —  $nowTitle" else ch.name
+                    val label = if (active) "✓ $baseLabel" else baseLabel
+                    addBtn("ch_$idx", label.take(62), highlight = active, preferFocus = active) {
                         closeQuickMenu()
                         switchLiveChannel(idx)
                     }
@@ -2055,10 +2238,16 @@ class PlayerActivity : AppCompatActivity() {
         currentLiveChannelIdx = idx
         contentId = "livetv_${ch.channelKey.hashCode()}"
         contentName = ch.name
-        displayTitle = "LIVE  •  ${ch.name}"
+        val nowTitle = LiveTvEngine.getNowNext(ch).now?.title
+        displayTitle = if (!nowTitle.isNullOrBlank()) "LIVE  •  ${ch.name}  —  $nowTitle" else "LIVE  •  ${ch.name}"
         titleText.text = displayTitle
         TankStorage.recordRecentChannel(this, ch.channelKey)
-        UiHelpers.showQuickToast(this, "LIVE (${idx + 1}/${liveChannels.size}): ${ch.name}")
+        val toastText = if (!nowTitle.isNullOrBlank()) {
+            "LIVE (${idx + 1}/${liveChannels.size}): ${ch.name} — $nowTitle"
+        } else {
+            "LIVE (${idx + 1}/${liveChannels.size}): ${ch.name}"
+        }
+        UiHelpers.showQuickToast(this, toastText)
 
         if (ch.url.startsWith("http", ignoreCase = true)) {
             streams = listOf(StreamItem("Live TV", ch.name, ch.url, null, ch.headers, resolution = "LIVE"))
@@ -2300,10 +2489,24 @@ class PlayerActivity : AppCompatActivity() {
             "${af.channelCount}ch ${af.sampleRate}Hz (${af.sampleMimeType?.substringAfter("/")}) [${UiHelpers.languageDisplayName(af.language)}]"
         } else "Audio: N/A"
         val bufSec = ((exo.bufferedPosition - exo.currentPosition).coerceAtLeast(0)) / 1000
+        val dropped = exo.videoDecoderCounters?.droppedBufferCount ?: 0
+        val estBps = bandwidthMeter?.bitrateEstimate ?: 0L
+        val bwMbps = if (estBps > 0L) String.format("%.1f Mbps", estBps / 1_000_000.0) else "N/A"
+        val tempStr = readSocTempString()
         val s = TankStorage.getSettings(this)
         val nightTag = if (s.nightMode) "ON" else "OFF"
         val decTag = if (s.preferFfmpegAudio) "FFmpeg" else "Sys"
-        statsOverlay.text = "Stream ${currentStreamIdx + 1}/${streams.size} ($decTag)\n$vInfo\n$aInfo\nBuffer: ${bufSec}s • Vol: $appVolumePercent% • Night: $nightTag"
+        statsOverlay.text = "Stream ${currentStreamIdx + 1}/${streams.size} ($decTag) • Net: $bwMbps\n$vInfo • Drops: $dropped\n$aInfo\nBuffer: ${bufSec}s • Vol: $appVolumePercent% • Night: $nightTag$tempStr"
+    }
+
+    private fun readSocTempString(): String {
+        return runCatching {
+            val f = File("/sys/class/thermal/thermal_zone0/temp")
+            if (!f.canRead()) return@runCatching ""
+            val raw = f.readText().trim().toDoubleOrNull() ?: return@runCatching ""
+            val c = if (raw > 200.0) raw / 1000.0 else raw
+            if (c in 10.0..115.0) String.format(" • SoC: %.0f°C", c) else ""
+        }.getOrDefault("")
     }
 
     private fun findNextEpisode(): EpisodeItem? {
@@ -2417,6 +2620,7 @@ class PlayerActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        PlayerRemoteBus.unregisterPlayer(this)
         TankStorage.updateSettings(this) { it.copy(appVolumePercent = appVolumePercent) }
         saveProgressNow(pushToCloud = true)
         progressTickJob?.cancel()

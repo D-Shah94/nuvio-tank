@@ -1,9 +1,17 @@
 package com.nuvio.tank
 
 import android.content.Context
+import android.util.Base64
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.security.SecureRandom
+import javax.crypto.Cipher
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.PBEKeySpec
+import javax.crypto.spec.SecretKeySpec
 
 data class AddonCatalogDef(
     val type: String,
@@ -97,7 +105,10 @@ data class TankSettings(
     val enableSkipIntro: Boolean = true,
     val autoSkipIntro: Boolean = false,
     val enableSponsorBlock: Boolean = true,
-    val cloudPushEnabled: Boolean = false    // Opt-in write-back to Nuvio Cloud
+    val enableDeArrow: Boolean = true,
+    val cloudPushEnabled: Boolean = false,   // Opt-in write-back to Nuvio Cloud
+    val dohProvider: String = "system",      // "system", "cloudflare", "google", "quad9", "adguard"
+    val customSubtitleFont: String = ""      // filename inside filesDir/fonts/ (empty = system font)
 )
 
 object TankStorage {
@@ -107,10 +118,12 @@ object TankStorage {
     private const val KEY_HISTORY = "watch_history"
     private const val KEY_LIBRARY = "library_items"
     private const val KEY_M3U_URL = "iptv_m3u_url"
+    private const val KEY_EPG_URL = "iptv_epg_url"
     private const val KEY_XTREAM = "iptv_xtream_json"
     private const val KEY_LIVE_FAVS = "iptv_favorite_keys"
     private const val KEY_LIVE_RECENTS = "iptv_recent_keys"
     private const val KEY_YT_HISTORY = "youtube_history_json"
+    private const val KEY_LAST_STREAMS = "last_working_streams_v1"
     private const val KEY_ACCOUNT = "nuvio_account_json"
 
     const val DEFAULT_CINEMETA = "https://v3-cinemeta.strem.io/manifest.json"
@@ -324,6 +337,76 @@ object TankStorage {
 
     fun setM3uUrl(context: Context, url: String) {
         prefs(context).edit().putString(KEY_M3U_URL, url.trim()).apply()
+    }
+
+    fun getEpgUrl(context: Context): String =
+        prefs(context).getString(KEY_EPG_URL, "") ?: ""
+
+    fun setEpgUrl(context: Context, url: String) {
+        prefs(context).edit().putString(KEY_EPG_URL, url.trim()).apply()
+    }
+
+    // --- Custom Subtitle Fonts (.ttf / .otf in filesDir/fonts/) ---
+
+    fun getFontsDir(context: Context): File =
+        File(context.filesDir, "fonts").apply { if (!exists()) mkdirs() }
+
+    fun listCustomFonts(context: Context): List<String> {
+        val files = getFontsDir(context).listFiles() ?: return emptyList()
+        return files
+            .filter { it.isFile && (it.name.endsWith(".ttf", true) || it.name.endsWith(".otf", true)) }
+            .map { it.name }
+            .sorted()
+    }
+
+    fun getCustomFontFile(context: Context, fileName: String): File? {
+        if (fileName.isBlank()) return null
+        val safeName = File(fileName).name
+        val f = File(getFontsDir(context), safeName)
+        return if (f.isFile && f.length() > 0L) f else null
+    }
+
+    fun deleteCustomFont(context: Context, fileName: String) {
+        getCustomFontFile(context, fileName)?.delete()
+        if (getSettings(context).customSubtitleFont == fileName) {
+            updateSettings(context) { it.copy(customSubtitleFont = "") }
+        }
+    }
+
+    // --- 7-Day "Reuse Last Working Link" Cache ---
+
+    fun saveLastWorkingStream(context: Context, contentId: String, fingerprint: String) {
+        if (contentId.isBlank() || fingerprint.isBlank()) return
+        val now = System.currentTimeMillis()
+        val cutoff = now - (7L * 86_400_000L)
+        val raw = prefs(context).getString(KEY_LAST_STREAMS, "{}") ?: "{}"
+        val obj = runCatching { JSONObject(raw) }.getOrDefault(JSONObject())
+        obj.put(contentId, JSONObject().put("fp", fingerprint).put("ts", now))
+
+        // Prune expired entries & cap at 60 titles
+        val kept = mutableListOf<Pair<String, JSONObject>>()
+        obj.keys().forEach { k ->
+            val entry = obj.optJSONObject(k)
+            val ts = entry?.optLong("ts", 0L) ?: 0L
+            if (entry != null && ts >= cutoff) kept.add(k to entry)
+        }
+        val clean = JSONObject()
+        kept.sortedByDescending { it.second.optLong("ts", 0L) }.take(60).forEach { (k, v) ->
+            clean.put(k, v)
+        }
+        prefs(context).edit().putString(KEY_LAST_STREAMS, clean.toString()).apply()
+    }
+
+    fun getLastWorkingStream(context: Context, contentId: String): String? {
+        if (contentId.isBlank()) return null
+        val raw = prefs(context).getString(KEY_LAST_STREAMS, null) ?: return null
+        val cutoff = System.currentTimeMillis() - (7L * 86_400_000L)
+        return runCatching {
+            val entry = JSONObject(raw).optJSONObject(contentId) ?: return@runCatching null
+            if (entry.optLong("ts", 0L) < cutoff) null
+            else entry.optString("fp").takeIf { it.isNotBlank() }
+        }.getOrNull()
+    }
     }
 
     fun getXtreamConfig(context: Context): XtreamConfig? {
@@ -708,7 +791,10 @@ object TankStorage {
             enableSkipIntro = p.getBoolean("set_skip_intro", true),
             autoSkipIntro = p.getBoolean("set_auto_skip_intro", false),
             enableSponsorBlock = p.getBoolean("set_sponsorblock", true),
-            cloudPushEnabled = p.getBoolean("set_cloud_push", false)
+            enableDeArrow = p.getBoolean("set_dearrow", true),
+            cloudPushEnabled = p.getBoolean("set_cloud_push", false),
+            dohProvider = p.getString("set_doh_provider", "system") ?: "system",
+            customSubtitleFont = p.getString("set_custom_font", "") ?: ""
         )
     }
 
@@ -733,19 +819,23 @@ object TankStorage {
             .putBoolean("set_skip_intro", next.enableSkipIntro)
             .putBoolean("set_auto_skip_intro", next.autoSkipIntro)
             .putBoolean("set_sponsorblock", next.enableSponsorBlock)
+            .putBoolean("set_dearrow", next.enableDeArrow)
             .putBoolean("set_cloud_push", next.cloudPushEnabled)
+            .putString("set_doh_provider", next.dohProvider)
+            .putString("set_custom_font", next.customSubtitleFont)
             .apply()
         return next
     }
 
     // --- 1-Click JSON Backup & Restore (Excludes Auth Tokens) ---
 
-    fun exportBackupJson(context: Context): String {
+    fun exportBackupJson(context: Context, pin: String = ""): String {
         val p = prefs(context)
         val s = getSettings(context)
         val root = JSONObject()
-            .put("version", 5)
+            .put("version", 6)
             .put("m3uUrl", getM3uUrl(context))
+            .put("epgUrl", getEpgUrl(context))
             .put("addons", JSONArray(p.getString(KEY_ADDONS, "[]") ?: "[]"))
             .put("library", JSONArray(p.getString(KEY_LIBRARY, "[]") ?: "[]"))
             .put("liveFavorites", JSONArray(p.getString(KEY_LIVE_FAVS, "[]") ?: "[]"))
@@ -781,17 +871,31 @@ object TankStorage {
                 .put("enableSkipIntro", s.enableSkipIntro)
                 .put("autoSkipIntro", s.autoSkipIntro)
                 .put("enableSponsorBlock", s.enableSponsorBlock)
+                .put("enableDeArrow", s.enableDeArrow)
                 .put("cloudPushEnabled", s.cloudPushEnabled)
+                .put("dohProvider", s.dohProvider)
+                .put("customSubtitleFont", s.customSubtitleFont)
         )
-        return root.toString(2)
+        val plain = root.toString(2)
+        return if (pin.isNotBlank()) encryptWithPin(plain, pin) else plain
     }
 
-    fun importBackupJson(context: Context, rawJson: String): Pair<Boolean, String> {
+    fun importBackupJson(context: Context, rawInput: String, pin: String = ""): Pair<Boolean, String> {
         return runCatching {
-            val root = JSONObject(rawJson.trim())
-            val p = prefs(context).edit()
+            val trimmed = rawInput.trim()
+            val outer = JSONObject(trimmed)
+            val root = if (outer.optBoolean("encrypted", false)) {
+                if (pin.isBlank()) return false to "This backup is PIN-encrypted — enter your PIN to restore."
+                val decrypted = decryptWithPin(outer, pin)
+                    ?: return false to "Incorrect PIN or corrupted encrypted backup."
+                JSONObject(decrypted)
+            } else {
+                outer
+            }
 
+            val p = prefs(context).edit()
             if (root.has("m3uUrl")) p.putString(KEY_M3U_URL, root.optString("m3uUrl", ""))
+            if (root.has("epgUrl")) p.putString(KEY_EPG_URL, root.optString("epgUrl", ""))
             root.optJSONArray("addons")?.let { if (it.length() > 0) p.putString(KEY_ADDONS, it.toString()) }
             root.optJSONArray("library")?.let { p.putString(KEY_LIBRARY, it.toString()) }
             root.optJSONArray("liveFavorites")?.let { p.putString(KEY_LIVE_FAVS, it.toString()) }
@@ -825,14 +929,52 @@ object TankStorage {
                         enableSkipIntro = s.optBoolean("enableSkipIntro", cur.enableSkipIntro),
                         autoSkipIntro = s.optBoolean("autoSkipIntro", cur.autoSkipIntro),
                         enableSponsorBlock = s.optBoolean("enableSponsorBlock", cur.enableSponsorBlock),
-                        cloudPushEnabled = s.optBoolean("cloudPushEnabled", cur.cloudPushEnabled)
+                        enableDeArrow = s.optBoolean("enableDeArrow", cur.enableDeArrow),
+                        cloudPushEnabled = s.optBoolean("cloudPushEnabled", cur.cloudPushEnabled),
+                        dohProvider = s.optString("dohProvider", cur.dohProvider),
+                        customSubtitleFont = s.optString("customSubtitleFont", cur.customSubtitleFont)
                     )
                 }
             }
+            NetworkClient.rebuildForDnsChange()
             LiveTvEngine.clearCache()
             true to "Backup restored successfully"
         }.getOrElse { e ->
             false to "Invalid backup JSON: ${e.message}"
         }
     }
+
+    private fun deriveAesKey(pin: String, salt: ByteArray): SecretKeySpec {
+        // PBKDF2WithHmacSHA1 is natively supported on API 22 (Fire OS 5)
+        val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA1")
+        val spec = PBEKeySpec(pin.toCharArray(), salt, 65_536, 256)
+        return SecretKeySpec(factory.generateSecret(spec).encoded, "AES")
+    }
+
+    private fun encryptWithPin(plainText: String, pin: String): String {
+        val rng = SecureRandom()
+        val salt = ByteArray(16).also { rng.nextBytes(it) }
+        val iv = ByteArray(12).also { rng.nextBytes(it) }
+        val key = deriveAesKey(pin, salt)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(128, iv))
+        val ct = cipher.doFinal(plainText.toByteArray(Charsets.UTF_8))
+        return JSONObject()
+            .put("encrypted", true)
+            .put("kdf", "PBKDF2WithHmacSHA1")
+            .put("salt", Base64.encodeToString(salt, Base64.NO_WRAP))
+            .put("iv", Base64.encodeToString(iv, Base64.NO_WRAP))
+            .put("data", Base64.encodeToString(ct, Base64.NO_WRAP))
+            .toString(2)
+    }
+
+    private fun decryptWithPin(envelope: JSONObject, pin: String): String? = runCatching {
+        val salt = Base64.decode(envelope.getString("salt"), Base64.NO_WRAP)
+        val iv = Base64.decode(envelope.getString("iv"), Base64.NO_WRAP)
+        val ct = Base64.decode(envelope.getString("data"), Base64.NO_WRAP)
+        val key = deriveAesKey(pin, salt)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
+        String(cipher.doFinal(ct), Charsets.UTF_8)
+    }.getOrNull()
 }

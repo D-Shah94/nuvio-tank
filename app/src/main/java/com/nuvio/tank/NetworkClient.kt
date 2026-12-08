@@ -6,10 +6,13 @@ import coil.Coil
 import coil.ImageLoader
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
+import okhttp3.dnsoverhttps.DnsOverHttps
 import org.conscrypt.Conscrypt
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.net.InetAddress
 import java.security.KeyStore
 import java.security.Security
 import java.security.cert.CertificateException
@@ -61,8 +64,15 @@ object NetworkClient {
         }
     }
 
+    fun rebuildForDnsChange() {
+        synchronized(initLock) {
+            clientInstance = null
+        }
+        warmupAsync()
+    }
+
     private fun buildClient(context: Context): OkHttpClient {
-        val builder = OkHttpClient.Builder()
+        val baseBuilder = OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(25, TimeUnit.SECONDS)
             .followRedirects(true)
@@ -77,10 +87,37 @@ object NetworkClient {
             val sslContext = SSLContext.getInstance("TLS", conscrypt).apply {
                 init(null, arrayOf(trustManager), null)
             }
-            builder.sslSocketFactory(sslContext.socketFactory, trustManager)
+            baseBuilder.sslSocketFactory(sslContext.socketFactory, trustManager)
         }
 
-        return builder.build()
+        val bootstrapClient = baseBuilder.build()
+        val dohProvider = runCatching { TankStorage.getSettings(context).dohProvider }.getOrDefault("system")
+        val dohDns = buildDnsOverHttps(bootstrapClient, dohProvider)
+
+        return if (dohDns != null) {
+            bootstrapClient.newBuilder().dns(dohDns).build()
+        } else {
+            bootstrapClient
+        }
+    }
+
+    private fun buildDnsOverHttps(bootstrapClient: OkHttpClient, provider: String): DnsOverHttps? {
+        val config = when (provider.lowercase()) {
+            "cloudflare" -> "https://cloudflare-dns.com/dns-query" to listOf("1.1.1.1", "1.0.0.1")
+            "google" -> "https://dns.google/dns-query" to listOf("8.8.8.8", "8.8.4.4")
+            "quad9" -> "https://dns.quad9.net/dns-query" to listOf("9.9.9.9", "149.112.112.112")
+            "adguard" -> "https://dns.adguard-dns.com/dns-query" to listOf("94.140.14.14", "94.140.15.15")
+            else -> return null
+        }
+        return runCatching {
+            val ips = config.second.map { InetAddress.getByName(it) }
+            DnsOverHttps.Builder()
+                .client(bootstrapClient)
+                .url(config.first.toHttpUrl())
+                .bootstrapDnsHosts(ips)
+                .includeIPv6(false)
+                .build()
+        }.getOrNull()
     }
 
     private fun buildCompositeTrustManager(context: Context): X509TrustManager {

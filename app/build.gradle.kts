@@ -17,8 +17,8 @@ android {
         applicationId = "com.nuvio.tank"
         minSdk = 21          // Fire OS 5.2.9.5 = Android 5.1 (API 22)
         targetSdk = 34
-        versionCode = 5
-        versionName = "0.5.0"
+        versionCode = 6
+        versionName = "0.6.0"
         multiDexEnabled = true
     }
 
@@ -142,6 +142,7 @@ dependencies {
 
     // Modern TLS 1.2/1.3 + HTTP stack for Android 5.1
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("com.squareup.okhttp3:okhttp-dnsoverhttps:4.12.0")
     implementation("org.conscrypt:conscrypt-android:2.5.3")
 
     // Lightweight image loader

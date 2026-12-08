@@ -127,7 +127,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(UiHelpers.dp(context, 8), 0, 0, UiHelpers.dp(context, 2))
         }
         clockProfileTv = TextView(this).apply {
-            text = "v0.5"
+            text = "v0.6"
             setTextColor(ThemeColors.TEXT_SECONDARY)
             textSize = 10.5f
             maxLines = 1
@@ -202,6 +202,24 @@ class MainActivity : AppCompatActivity() {
 
         startClockLoop()
         startConfigServer()
+
+        PlayerRemoteBus.onRemoteSearch = { mode, query ->
+            runOnUiThread {
+                loadJob?.cancel()
+                homeRowsAdapter = null
+                focusedCardAction = null
+                contentHost.removeAllViews()
+                if (mode == "youtube") {
+                    activeSection = Section.YOUTUBE
+                    updateRailStyles()
+                    renderYouTube(initialSearch = query)
+                } else {
+                    activeSection = Section.SEARCH
+                    updateRailStyles()
+                    renderSearch(initialQuery = query)
+                }
+            }
+        }
 
         scope.launch(Dispatchers.IO) {
             if (TankStorage.getAccountSession(this@MainActivity) != null) {
@@ -290,7 +308,7 @@ class MainActivity : AppCompatActivity() {
         val time = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
         val acc = TankStorage.getAccountSession(this)
         val profName = acc?.profiles?.firstOrNull { it.profileIndex == acc.activeProfileIndex }?.name
-        clockProfileTv.text = if (!profName.isNullOrBlank()) "$time  •  $profName" else "$time  •  v0.5"
+        clockProfileTv.text = if (!profName.isNullOrBlank()) "$time  •  $profName" else "$time  •  v0.6"
     }
 
     private fun hideKeyboard(view: View) {
@@ -975,6 +993,7 @@ class MainActivity : AppCompatActivity() {
         contentHost.addView(container)
 
         loadJob = scope.launch {
+            val epgDeferred = async { LiveTvEngine.loadEpgIfConfigured(this@MainActivity) }
             val result = LiveTvEngine.loadChannels(this@MainActivity)
             allChannels = result.channels
             if (allChannels.isEmpty()) {
@@ -1049,6 +1068,10 @@ class MainActivity : AppCompatActivity() {
             }
 
             applyFilters()
+            val epgCount = epgDeferred.await()
+            if (epgCount > 0) {
+                chAdapter.notifyDataSetChanged()
+            }
         }
     }
 
@@ -1197,7 +1220,7 @@ class MainActivity : AppCompatActivity() {
     // YOUTUBE: Built-In Ad-Free YouTube Hub (SponsorBlock + History + SmartTube)
     // =========================================================================
 
-    private fun renderYouTube() {
+    private fun renderYouTube(initialSearch: String? = null) {
         contentHost.removeAllViews()
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1395,7 +1418,13 @@ class MainActivity : AppCompatActivity() {
             } else false
         }
 
-        loadYouTube("Trending", "Trending")
+        if (!initialSearch.isNullOrBlank()) {
+            searchInput.setText(initialSearch)
+            loadYouTube("\"$initialSearch\"", initialSearch)
+            ytGrid.requestFocus()
+        } else {
+            loadYouTube("Trending", "Trending")
+        }
     }
 
     private fun playYouTubeVideo(video: YouTubeVideoItem) {
@@ -1439,7 +1468,7 @@ class MainActivity : AppCompatActivity() {
     // SEARCH: Combined Movies + Series Search (Keyboard-Friendly)
     // =========================================================================
 
-    private fun renderSearch() {
+    private fun renderSearch(initialQuery: String? = null) {
         contentHost.removeAllViews()
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1545,6 +1574,11 @@ class MainActivity : AppCompatActivity() {
         container.addView(statusTv)
         container.addView(grid)
         contentHost.addView(container)
+
+        if (!initialQuery.isNullOrBlank()) {
+            input.setText(initialQuery)
+            runSearch()
+        }
     }
 
     // =========================================================================
@@ -1635,7 +1669,7 @@ class MainActivity : AppCompatActivity() {
             typeface = Typeface.DEFAULT_BOLD
         })
         leftCard.addView(TextView(this).apply {
-            text = "Scan on Wi-Fi to cast videos, sign into Nuvio, add Addons, Xtream/M3U, or backup"
+            text = "Scan on Wi-Fi for TV Remote (/remote), phone search, Nuvio sync, IPTV EPG, fonts & PIN backup"
             setTextColor(ThemeColors.TEXT_SECONDARY)
             textSize = 11f
             gravity = Gravity.CENTER
@@ -2163,6 +2197,55 @@ class MainActivity : AppCompatActivity() {
             refresh()
         }
 
+        addSettingRow(
+            "YouTube DeArrow Clean Titles",
+            "Replaces clickbait YouTube titles with community-curated titles",
+            { if (TankStorage.getSettings(this).enableDeArrow) "ON" else "OFF" }
+        ) { _, refresh ->
+            TankStorage.updateSettings(this) { it.copy(enableDeArrow = !it.enableDeArrow) }
+            refresh()
+        }
+
+        addSettingRow(
+            "Custom Subtitle Font (.ttf / .otf)",
+            "Upload fonts like Lexend Deca via the QR Companion page",
+            { TankStorage.getSettings(this).customSubtitleFont.ifBlank { "System Default" } }
+        ) { row, refresh ->
+            val fonts = listOf("") + TankStorage.listCustomFonts(this)
+            val labels = fonts.map { it.ifBlank { "System Default" } }
+            val cur = TankStorage.getSettings(this).customSubtitleFont
+            val curIdx = fonts.indexOf(cur).coerceAtLeast(0)
+            UiHelpers.showTvPickerDialog(this, "Subtitle Font", labels, curIdx, row) { idx ->
+                TankStorage.updateSettings(this) { it.copy(customSubtitleFont = fonts[idx]) }
+                refresh()
+            }
+        }
+
+        val dohOptions = listOf(
+            "system" to "System DNS",
+            "cloudflare" to "Cloudflare (1.1.1.1)",
+            "google" to "Google (8.8.8.8)",
+            "quad9" to "Quad9 (9.9.9.9)",
+            "adguard" to "AdGuard DNS"
+        )
+        addSettingRow(
+            "DNS over HTTPS (Encrypted DNS)",
+            "Bypasses ISP DNS blocks across addons, YouTube & streams",
+            {
+                val cur = TankStorage.getSettings(this).dohProvider
+                dohOptions.firstOrNull { it.first == cur }?.second ?: "System DNS"
+            }
+        ) { row, refresh ->
+            val cur = TankStorage.getSettings(this).dohProvider
+            val curIdx = dohOptions.indexOfFirst { it.first == cur }.coerceAtLeast(0)
+            UiHelpers.showTvPickerDialog(this, "DNS over HTTPS", dohOptions.map { it.second }, curIdx, row) { idx ->
+                TankStorage.updateSettings(this) { it.copy(dohProvider = dohOptions[idx].first) }
+                NetworkClient.rebuildForDnsChange()
+                refresh()
+                UiHelpers.showQuickToast(this, "DNS switched to ${dohOptions[idx].second}")
+            }
+        }
+
         val volPresets = listOf(25, 50, 75, 100, 125, 150, 175, 200)
         addSettingRow(
             "Default App Volume (Bluetooth-Safe)",
@@ -2244,7 +2327,7 @@ class MainActivity : AppCompatActivity() {
         val totalMb = mi.totalMem / (1024 * 1024)
 
         col.addView(TextView(this).apply {
-            text = "Device: ${Build.MODEL} • Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) • RAM: ${availMb}MB free / ${totalMb}MB total • Nuvio Tank v0.5"
+            text = "Device: ${Build.MODEL} • Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) • RAM: ${availMb}MB free / ${totalMb}MB total • Nuvio Tank v0.6"
             setTextColor(ThemeColors.TEXT_SECONDARY)
             textSize = 11f
             setPadding(UiHelpers.dp(context, 4), UiHelpers.dp(context, 12), 0, 0)
@@ -2454,6 +2537,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        PlayerRemoteBus.onRemoteSearch = null
         runCatching { unregisterReceiver(adbAddonReceiver) }
         server?.stop()
         clockJob?.cancel()
@@ -2724,6 +2808,7 @@ class MainActivity : AppCompatActivity() {
             val logoIv: ImageView,
             val starTv: TextView,
             val nameTv: TextView,
+            val epgTv: TextView,
             val groupTv: TextView
         ) : RecyclerView.ViewHolder(row)
 
@@ -2755,14 +2840,27 @@ class MainActivity : AppCompatActivity() {
                 visibility = View.GONE
                 setPadding(0, 0, UiHelpers.dp(ctx, 6), 0)
             }
+            val textCol = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
             val nameTv = TextView(ctx).apply {
                 setTextColor(ThemeColors.TEXT_PRIMARY)
                 textSize = 13f
                 typeface = Typeface.DEFAULT_BOLD
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
+            val epgTv = TextView(ctx).apply {
+                setTextColor(ThemeColors.TEXT_SECONDARY)
+                textSize = 10.5f
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                visibility = View.GONE
+            }
+            textCol.addView(nameTv)
+            textCol.addView(epgTv)
+
             val groupTv = TextView(ctx).apply {
                 setTextColor(ThemeColors.ACCENT)
                 textSize = 11f
@@ -2770,9 +2868,9 @@ class MainActivity : AppCompatActivity() {
             }
             row.addView(logoIv)
             row.addView(starTv)
-            row.addView(nameTv)
+            row.addView(textCol)
             row.addView(groupTv)
-            return VH(row, logoIv, starTv, nameTv, groupTv)
+            return VH(row, logoIv, starTv, nameTv, epgTv, groupTv)
         }
 
         override fun getItemCount(): Int = items.size
@@ -2782,6 +2880,18 @@ class MainActivity : AppCompatActivity() {
             holder.nameTv.text = ch.name
             holder.groupTv.text = ch.group
             holder.starTv.visibility = if (ch.channelKey in favorites) View.VISIBLE else View.GONE
+
+            val nn = LiveTvEngine.getNowNext(ch)
+            val epgLine = buildList {
+                nn.now?.let { add("Now: ${it.title}") }
+                nn.next?.let { add("Next: ${it.title}") }
+            }.joinToString("  •  ")
+            if (epgLine.isNotBlank()) {
+                holder.epgTv.text = epgLine
+                holder.epgTv.visibility = View.VISIBLE
+            } else {
+                holder.epgTv.visibility = View.GONE
+            }
 
             if (!ch.logo.isNullOrBlank()) {
                 holder.logoIv.visibility = View.VISIBLE
