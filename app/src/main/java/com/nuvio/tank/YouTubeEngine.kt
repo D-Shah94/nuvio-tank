@@ -36,8 +36,12 @@ data class YouTubeVideoItem(
 data class YouTubeResolvedPlayback(
     val title: String,
     val videoId: String,
+    val channelName: String = "",
+    val thumbnailUrl: String? = null,
+    val durationSec: Long = 0L,
     val streams: List<StreamItem>,
     val subtitles: List<ExternalSubtitle>,
+    val relatedVideos: List<YouTubeVideoItem> = emptyList(),
     val isLive: Boolean,
     val error: String? = null
 )
@@ -72,7 +76,6 @@ object SmartTubeHelper {
             }
         }
 
-        // Dynamic fallback: catches renamed/forked SmartTube or YouTube builds
         runCatching {
             val probe = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/watch?v=dQw4w9WgXcQ"))
             val activities = pm.queryIntentActivities(probe, 0)
@@ -131,11 +134,49 @@ object YouTubeEngine {
         initialized = true
     }
 
+    fun isYouTubeUrl(url: String): Boolean {
+        val low = url.trim().lowercase()
+        return low.contains("youtube.com/") || low.contains("youtu.be/")
+    }
+
     fun extractVideoId(urlOrId: String): String {
         val trimmed = urlOrId.trim()
         if (Regex("^[a-zA-Z0-9_-]{11}$").matches(trimmed)) return trimmed
         val match = Regex("(?:v=|youtu\\.be/|/shorts/|/embed/|/live/)([a-zA-Z0-9_-]{11})").find(trimmed)
         return match?.groupValues?.get(1) ?: trimmed
+    }
+
+    private fun toVideoItem(item: StreamInfoItem): YouTubeVideoItem? {
+        val url = item.url ?: return null
+        val vid = extractVideoId(url)
+        val thumb = item.thumbnails.maxByOrNull { it.width }?.url
+            ?: "https://i.ytimg.com/vi/$vid/hqdefault.jpg"
+        val isLive = item.streamType == StreamType.LIVE_STREAM || item.duration < 0
+        val views = formatCompactViews(item.viewCount)
+        val date = item.textualUploadDate.orEmpty()
+        val meta = listOf(views, date).filter { it.isNotBlank() }.joinToString(" • ")
+
+        return YouTubeVideoItem(
+            videoId = vid,
+            url = url,
+            title = item.name.orEmpty().ifBlank { "Untitled Video" },
+            channelName = item.uploaderName.orEmpty(),
+            thumbnailUrl = thumb,
+            durationSec = item.duration,
+            metaLine = meta,
+            isLive = isLive
+        )
+    }
+
+    private fun normalizeYouTubeCaptionUrlToVtt(rawUrl: String): String {
+        val trimmed = rawUrl.trim()
+        if (trimmed.contains("fmt=vtt", ignoreCase = true)) return trimmed
+        return if (Regex("([?&])fmt=[^&]+", RegexOption.IGNORE_CASE).containsMatchIn(trimmed)) {
+            trimmed.replace(Regex("([?&])fmt=[^&]+", RegexOption.IGNORE_CASE), "$1fmt=vtt")
+        } else {
+            val sep = if (trimmed.contains("?")) "&" else "?"
+            "${trimmed}${sep}fmt=vtt"
+        }
     }
 
     suspend fun fetchCategoryOrSearch(query: String?): Pair<List<YouTubeVideoItem>, String?> =
@@ -159,27 +200,7 @@ object YouTubeEngine {
 
                 val mapped = rawItems
                     .filterIsInstance<StreamInfoItem>()
-                    .mapNotNull { item ->
-                        val url = item.url ?: return@mapNotNull null
-                        val vid = extractVideoId(url)
-                        val thumb = item.thumbnails.maxByOrNull { it.width }?.url
-                            ?: "https://i.ytimg.com/vi/$vid/hqdefault.jpg"
-                        val isLive = item.streamType == StreamType.LIVE_STREAM || item.duration < 0
-                        val views = formatCompactViews(item.viewCount)
-                        val date = item.textualUploadDate.orEmpty()
-                        val meta = listOf(views, date).filter { it.isNotBlank() }.joinToString(" • ")
-
-                        YouTubeVideoItem(
-                            videoId = vid,
-                            url = url,
-                            title = item.name.orEmpty().ifBlank { "Untitled Video" },
-                            channelName = item.uploaderName.orEmpty(),
-                            thumbnailUrl = thumb,
-                            durationSec = item.duration,
-                            metaLine = meta,
-                            isLive = isLive
-                        )
-                    }
+                    .mapNotNull { toVideoItem(it) }
                 mapped to null
             }.getOrElse { e ->
                 emptyList<YouTubeVideoItem>() to (e.message ?: e.javaClass.simpleName)
@@ -197,6 +218,9 @@ object YouTubeEngine {
             ensureInit()
             val info = StreamInfo.getInfo(ServiceList.YouTube, watchUrl)
             val title = info.name.orEmpty().ifBlank { "YouTube Video" }
+            val channelName = info.uploaderName.orEmpty()
+            val thumb = info.thumbnails.maxByOrNull { it.width }?.url
+                ?: "https://i.ytimg.com/vi/$vid/hqdefault.jpg"
             val isLive = info.streamType == StreamType.LIVE_STREAM
             val settings = TankStorage.getSettings(context)
             val resultStreams = mutableListOf<StreamItem>()
@@ -301,25 +325,58 @@ object YouTubeEngine {
                 )
             }
 
-            // 6. YouTube closed captions
+            // 6. YouTube closed captions normalized to WebVTT (fmt=vtt) for Media3 stability
             val subs = info.subtitles
                 .filter { it.isUrl && it.content.startsWith("http") }
-                .sortedBy { it.isAutoGenerated }
-                .take(12)
+                .sortedWith(
+                    compareBy<org.schabi.newpipe.extractor.stream.SubtitlesStream> { it.isAutoGenerated }
+                        .thenByDescending { it.format?.suffix.equals("vtt", true) }
+                )
+                .distinctBy { "${it.languageTag.orEmpty().lowercase()}_${it.isAutoGenerated}" }
+                .take(14)
                 .mapIndexed { idx, sub ->
                     val autoTag = if (sub.isAutoGenerated) " (Auto)" else ""
                     ExternalSubtitle(
                         id = "yt_sub_$idx",
                         lang = (sub.languageTag ?: "EN").uppercase(),
-                        url = sub.content,
+                        url = normalizeYouTubeCaptionUrlToVtt(sub.content),
                         addonName = "YouTube$autoTag"
                     )
                 }
 
+            // 7. Related videos (already parsed in the same StreamInfo response — zero extra HTTP calls)
+            val related = info.relatedItems
+                .filterIsInstance<StreamInfoItem>()
+                .mapNotNull { toVideoItem(it) }
+                .filterNot { it.videoId == vid }
+                .take(16)
+
             if (resultStreams.isEmpty()) {
-                YouTubeResolvedPlayback(title, vid, emptyList(), subs, isLive, "No playable YouTube streams extracted.")
+                YouTubeResolvedPlayback(
+                    title = title,
+                    videoId = vid,
+                    channelName = channelName,
+                    thumbnailUrl = thumb,
+                    durationSec = info.duration,
+                    streams = emptyList(),
+                    subtitles = subs,
+                    relatedVideos = related,
+                    isLive = isLive,
+                    error = "No playable YouTube streams extracted."
+                )
             } else {
-                YouTubeResolvedPlayback(title, vid, resultStreams, subs, isLive, null)
+                YouTubeResolvedPlayback(
+                    title = title,
+                    videoId = vid,
+                    channelName = channelName,
+                    thumbnailUrl = thumb,
+                    durationSec = info.duration,
+                    streams = resultStreams,
+                    subtitles = subs,
+                    relatedVideos = related,
+                    isLive = isLive,
+                    error = null
+                )
             }
         }.getOrElse { e ->
             YouTubeResolvedPlayback(
@@ -327,6 +384,7 @@ object YouTubeEngine {
                 videoId = vid,
                 streams = emptyList(),
                 subtitles = emptyList(),
+                relatedVideos = emptyList(),
                 isLive = false,
                 error = e.message ?: e.javaClass.simpleName
             )
@@ -354,7 +412,7 @@ object YouTubeEngine {
                 if (trackType == "ORIGINAL") score += 40
                 if (preferredLang != "auto" && localeLang == preferredLang.lowercase()) score += 80
                 if (a.format?.suffix.equals("m4a", true) || a.codec.orEmpty().contains("mp4a", true)) {
-                    score += 30 // AAC/M4A hardware-friendly on Fire OS 5
+                    score += 30
                 }
                 score += (a.averageBitrate.coerceIn(0, 256) / 16)
                 score

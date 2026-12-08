@@ -27,7 +27,6 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.recyclerview.widget.GridLayoutManager
@@ -41,9 +40,11 @@ import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 
@@ -53,10 +54,10 @@ class MainActivity : AppCompatActivity() {
         HOME("Home"),
         MOVIES("Movies"),
         SERIES("Series"),
-        LIVE_TV("Live TV"),
-        CALENDAR("Calendar"),
-        YOUTUBE("YouTube"),
         SEARCH("Search"),
+        LIVE_TV("Live TV"),
+        YOUTUBE("YouTube"),
+        CALENDAR("Calendar"),
         LIBRARY("Library"),
         ADDONS("Account & Addons"),
         SETTINGS("Settings")
@@ -64,6 +65,7 @@ class MainActivity : AppCompatActivity() {
 
     private val scope = MainScope()
     private var loadJob: Job? = null
+    private var clockJob: Job? = null
     private var server: PhoneConfigServer? = null
     private var serverIp: String = "check-wifi"
     private var serverStatus: String = "Starting..."
@@ -71,11 +73,15 @@ class MainActivity : AppCompatActivity() {
     private var activeSection = Section.HOME
     private val navButtons = mutableMapOf<Section, Button>()
     private lateinit var contentHost: FrameLayout
+    private lateinit var clockProfileTv: TextView
 
-    // Non-destructive Home refresh tracking (prevents cold-start double-fetch & focus wipe on Back)
+    // Non-destructive Home refresh tracking
     private var hasCompletedInitialResume = false
     private var homeRowsAdapter: HomeRowsAdapter? = null
     private var cachedHomeCatalogRows: List<HomeRow> = emptyList()
+
+    // Focused context targets for ☰ Menu button on Home/Library cards & Live TV channels
+    private var focusedCardAction: (() -> Unit)? = null
 
     private val adbAddonReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -96,11 +102,12 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
+        // Grouped Left Navigation Rail + Live Clock + Profile Badge
         val railScroll = ScrollView(this).apply {
             setBackgroundColor(ThemeColors.BG_RAIL)
             isVerticalScrollBarEnabled = false
             layoutParams = LinearLayout.LayoutParams(
-                UiHelpers.dp(context, 168),
+                UiHelpers.dp(context, 174),
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
         }
@@ -113,41 +120,59 @@ class MainActivity : AppCompatActivity() {
         }
 
         val brand = TextView(this).apply {
-            text = "NUVIO"
+            text = "NUVIO TANK"
             setTextColor(ThemeColors.ACCENT)
-            textSize = 17f
+            textSize = 15.5f
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(UiHelpers.dp(context, 10), 0, 0, UiHelpers.dp(context, 1))
+            setPadding(UiHelpers.dp(context, 8), 0, 0, UiHelpers.dp(context, 2))
         }
-        val subBrand = TextView(this).apply {
-            text = "TANK v0.4"
+        clockProfileTv = TextView(this).apply {
+            text = "v0.5"
             setTextColor(ThemeColors.TEXT_SECONDARY)
-            textSize = 9.5f
-            setPadding(UiHelpers.dp(context, 10), 0, 0, UiHelpers.dp(context, 12))
+            textSize = 10.5f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(UiHelpers.dp(context, 8), 0, 0, UiHelpers.dp(context, 10))
         }
         rail.addView(brand)
-        rail.addView(subBrand)
+        rail.addView(clockProfileTv)
 
-        Section.values().forEach { section ->
-            val btn = Button(this).apply {
-                text = section.label
-                isAllCaps = false
-                gravity = Gravity.START or Gravity.CENTER_VERTICAL
-                setTextColor(ThemeColors.TEXT_PRIMARY)
-                textSize = 12.5f
-                isFocusable = true
-                val h = UiHelpers.dp(context, 10)
-                val v = UiHelpers.dp(context, 7)
-                setPadding(h, v, h, v)
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = UiHelpers.dp(context, 4) }
-                setOnClickListener { switchSection(section) }
+        fun addRailGroup(label: String, sections: List<Section>) {
+            rail.addView(TextView(this).apply {
+                text = label
+                setTextColor(ThemeColors.TEXT_MUTED)
+                textSize = 9.5f
+                typeface = Typeface.DEFAULT_BOLD
+                setPadding(UiHelpers.dp(context, 9), UiHelpers.dp(context, 7), 0, UiHelpers.dp(context, 4))
+            })
+            sections.forEach { section ->
+                val btn = Button(this).apply {
+                    text = section.label
+                    isAllCaps = false
+                    gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                    setTextColor(ThemeColors.TEXT_PRIMARY)
+                    textSize = 12.5f
+                    isFocusable = true
+                    val h = UiHelpers.dp(context, 10)
+                    val v = UiHelpers.dp(context, 7)
+                    setPadding(h, v, h, v)
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = UiHelpers.dp(context, 3) }
+                    setOnFocusChangeListener { _, hasFocus ->
+                        if (hasFocus) focusedCardAction = null
+                    }
+                    setOnClickListener { switchSection(section) }
+                }
+                navButtons[section] = btn
+                rail.addView(btn)
             }
-            navButtons[section] = btn
-            rail.addView(btn)
         }
+
+        addRailGroup("BROWSE", listOf(Section.HOME, Section.MOVIES, Section.SERIES, Section.SEARCH))
+        addRailGroup("LIVE & VIDEO", listOf(Section.LIVE_TV, Section.YOUTUBE, Section.CALENDAR))
+        addRailGroup("MY NUVIO", listOf(Section.LIBRARY, Section.ADDONS, Section.SETTINGS))
 
         railScroll.addView(rail)
 
@@ -175,11 +200,13 @@ class MainActivity : AppCompatActivity() {
             ContextCompat.RECEIVER_EXPORTED
         )
 
+        startClockLoop()
         startConfigServer()
 
         scope.launch(Dispatchers.IO) {
             if (TankStorage.getAccountSession(this@MainActivity) != null) {
                 NuvioCloudSync.syncAllSync(this@MainActivity)
+                withContext(Dispatchers.Main) { updateClockAndProfile() }
             } else {
                 TankStorage.refreshAddonManifests(this@MainActivity)
             }
@@ -189,13 +216,28 @@ class MainActivity : AppCompatActivity() {
         navButtons[Section.HOME]?.requestFocus()
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        val browseType = intent.getStringExtra("open_browse_type")
+        val browseGenre = intent.getStringExtra("open_browse_genre")
+        if (!browseType.isNullOrBlank()) {
+            activeSection = if (browseType == "series") Section.SERIES else Section.MOVIES
+            updateRailStyles()
+            loadJob?.cancel()
+            homeRowsAdapter = null
+            focusedCardAction = null
+            contentHost.removeAllViews()
+            renderBrowseGrid(browseType, initialGenre = browseGenre ?: "Popular")
+        }
+    }
+
     override fun onResume() {
         super.onResume()
+        updateClockAndProfile()
         if (!hasCompletedInitialResume) {
             hasCompletedInitialResume = true
             return
         }
-        // Refresh local rows without tearing down scroll/focus or re-fetching network catalogs
         when (activeSection) {
             Section.HOME -> refreshHomeLocalRowsInPlace()
             Section.LIBRARY -> renderLibrary()
@@ -204,12 +246,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_MENU) {
+            focusedCardAction?.let {
+                it.invoke()
+                return true
+            }
+        }
         if (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
             val delta = if (keyCode == KeyEvent.KEYCODE_VOLUME_UP) 5 else -5
             val updated = TankStorage.updateSettings(this) {
                 it.copy(appVolumePercent = (it.appVolumePercent + delta).coerceIn(0, 200))
             }
-            Toast.makeText(this, "Default App Volume: ${updated.appVolumePercent}%", Toast.LENGTH_SHORT).show()
+            UiHelpers.showQuickToast(this, "Default App Volume: ${updated.appVolumePercent}%")
             return true
         }
         if (keyCode == KeyEvent.KEYCODE_BACK) {
@@ -226,6 +274,23 @@ class MainActivity : AppCompatActivity() {
             }
         }
         return super.onKeyDown(keyCode, event)
+    }
+
+    private fun startClockLoop() {
+        clockJob?.cancel()
+        clockJob = scope.launch {
+            while (true) {
+                updateClockAndProfile()
+                delay(30_000L)
+            }
+        }
+    }
+
+    private fun updateClockAndProfile() {
+        val time = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+        val acc = TankStorage.getAccountSession(this)
+        val profName = acc?.profiles?.firstOrNull { it.profileIndex == acc.activeProfileIndex }?.name
+        clockProfileTv.text = if (!profName.isNullOrBlank()) "$time  •  $profName" else "$time  •  v0.5"
     }
 
     private fun hideKeyboard(view: View) {
@@ -251,6 +316,7 @@ class MainActivity : AppCompatActivity() {
     private fun renderCurrentSection() {
         loadJob?.cancel()
         homeRowsAdapter = null
+        focusedCardAction = null
         contentHost.removeAllViews()
         when (activeSection) {
             Section.HOME -> renderHome()
@@ -267,7 +333,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // HOME: Hero Bar + Horizontal Carousels
+    // HOME: Two-Column Hero Card (RGB_565 Poster) + Horizontal Carousels + Context Menu
     // =========================================================================
 
     private data class HomeRow(val title: String, val items: List<RowCard>)
@@ -301,25 +367,92 @@ class MainActivity : AppCompatActivity() {
         adapter.submit(buildLocalHomeRows() + cachedHomeCatalogRows)
     }
 
+    private fun showCardContextMenu(card: RowCard, anchor: View?, onModified: () -> Unit) {
+        val inLib = TankStorage.isInLibrary(this, card.meta.id)
+        val inCw = card.progress != null || TankStorage.getProgressForContent(this, card.meta.id) != null
+        val opts = mutableListOf("Open Details")
+        if (inCw) opts.add("Remove from Continue Watching")
+        opts.add("Mark as Watched")
+        opts.add(if (inLib) "Remove from Library" else "+ Add to Library")
+
+        UiHelpers.showTvPickerDialog(
+            context = this,
+            title = card.meta.name,
+            options = opts,
+            selectedIndex = 0,
+            restoreFocusTo = anchor
+        ) { idx ->
+            when (opts[idx]) {
+                "Open Details" -> openDetail(card.meta)
+                "Remove from Continue Watching" -> {
+                    TankStorage.removeContinueWatching(this, card.meta.id)
+                    UiHelpers.showQuickToast(this, "Removed from Continue Watching")
+                    onModified()
+                }
+                "Mark as Watched" -> {
+                    val w = card.progress
+                    TankStorage.markContentWatched(
+                        context = this,
+                        contentId = card.meta.id,
+                        type = card.meta.type,
+                        name = card.meta.name,
+                        poster = card.meta.poster,
+                        videoId = w?.videoId ?: card.meta.id,
+                        season = w?.season ?: 0,
+                        episode = w?.episode ?: 0,
+                        episodeTitle = w?.episodeTitle ?: ""
+                    )
+                    UiHelpers.showQuickToast(this, "Marked as watched")
+                    onModified()
+                }
+                else -> {
+                    val added = TankStorage.toggleLibrary(
+                        this,
+                        LibraryEntry(card.meta.id, card.meta.type, card.meta.name, card.meta.poster, card.meta.releaseInfo)
+                    )
+                    UiHelpers.showQuickToast(this, if (added) "Added to Library" else "Removed from Library")
+                    onModified()
+                }
+            }
+        }
+    }
+
     private fun renderHome() {
         contentHost.removeAllViews()
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             val pad = UiHelpers.dp(context, 18)
-            setPadding(pad, UiHelpers.dp(context, 14), pad, UiHelpers.dp(context, 10))
+            setPadding(pad, UiHelpers.dp(context, 12), pad, UiHelpers.dp(context, 10))
         }
 
+        // Two-Column Compact Hero Card with RGB_565 Poster Preview (Zero IP/QR clutter on Home)
         val heroBox = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             background = UiHelpers.roundedBg(
                 context, ThemeColors.BG_SURFACE, ThemeColors.BORDER_NORMAL, strokeDp = 1, radiusDp = 10
             )
-            val p = UiHelpers.dp(context, 12)
-            setPadding(p, UiHelpers.dp(context, 10), p, UiHelpers.dp(context, 10))
+            val p = UiHelpers.dp(context, 11)
+            setPadding(p, UiHelpers.dp(context, 9), p, UiHelpers.dp(context, 9))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = UiHelpers.dp(context, 12) }
+            ).apply { bottomMargin = UiHelpers.dp(context, 11) }
+        }
+
+        val heroPoster = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            setBackgroundColor(Color.parseColor("#131622"))
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                UiHelpers.dp(context, 62),
+                UiHelpers.dp(context, 90)
+            ).apply { rightMargin = UiHelpers.dp(context, 12) }
+        }
+
+        val heroTextCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
 
         val heroTitle = TextView(this).apply {
@@ -331,7 +464,7 @@ class MainActivity : AppCompatActivity() {
             ellipsize = TextUtils.TruncateAt.END
         }
         val heroMeta = TextView(this).apply {
-            text = "Use D-pad to browse • Press OK to open details"
+            text = "Use D-pad to browse  •  OK Open  •  ☰ Options"
             setTextColor(ThemeColors.ACCENT)
             textSize = 11.5f
             setPadding(0, UiHelpers.dp(context, 2), 0, UiHelpers.dp(context, 3))
@@ -343,9 +476,37 @@ class MainActivity : AppCompatActivity() {
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
         }
-        heroBox.addView(heroTitle)
-        heroBox.addView(heroMeta)
-        heroBox.addView(heroDesc)
+        heroTextCol.addView(heroTitle)
+        heroTextCol.addView(heroMeta)
+        heroTextCol.addView(heroDesc)
+
+        heroBox.addView(heroPoster)
+        heroBox.addView(heroTextCol)
+
+        fun updateHero(card: RowCard) {
+            heroTitle.text = card.meta.name
+            val metaParts = buildList {
+                add(if (card.meta.type == "series") "Series" else "Movie")
+                if (card.meta.releaseInfo.isNotBlank()) add(card.meta.releaseInfo)
+                if (card.meta.imdbRating.isNotBlank()) add("★ ${card.meta.imdbRating}")
+                card.progress?.let { w ->
+                    if (w.season > 0) add("Resume S${w.season}E${w.episode} (${w.progressPercent}%)")
+                    else add("Resume ${UiHelpers.formatDurationMs(w.positionMs)} (${w.progressPercent}%)")
+                }
+                add("☰ Options")
+            }
+            heroMeta.text = metaParts.joinToString("  •  ")
+            heroDesc.text = card.meta.description.ifBlank { "Press OK to view details and load streams." }
+            if (!card.meta.poster.isNullOrBlank()) {
+                heroPoster.visibility = View.VISIBLE
+                heroPoster.load(card.meta.poster) {
+                    size(150, 225)
+                    crossfade(false)
+                }
+            } else {
+                heroPoster.visibility = View.GONE
+            }
+        }
 
         val rowsRecycler = RecyclerView(this).apply {
             layoutManager = LinearLayoutManager(this@MainActivity)
@@ -354,21 +515,16 @@ class MainActivity : AppCompatActivity() {
         }
 
         val rowsAdapter = HomeRowsAdapter(
-            onFocus = { card ->
-                heroTitle.text = card.meta.name
-                val metaParts = buildList {
-                    add(if (card.meta.type == "series") "Series" else "Movie")
-                    if (card.meta.releaseInfo.isNotBlank()) add(card.meta.releaseInfo)
-                    if (card.meta.imdbRating.isNotBlank()) add("IMDb ${card.meta.imdbRating}")
-                    card.progress?.let { w ->
-                        if (w.season > 0) add("Resume S${w.season}E${w.episode} (${w.progressPercent}%)")
-                        else add("Resume ${UiHelpers.formatDurationMs(w.positionMs)} (${w.progressPercent}%)")
-                    }
+            onFocus = { card, view ->
+                updateHero(card)
+                focusedCardAction = {
+                    showCardContextMenu(card, view) { refreshHomeLocalRowsInPlace() }
                 }
-                heroMeta.text = metaParts.joinToString("  •  ")
-                heroDesc.text = card.meta.description.ifBlank { "Press OK to view details and load streams." }
             },
-            onClick = { card -> openDetail(card.meta) }
+            onClick = { card -> openDetail(card.meta) },
+            onLongClick = { card, view ->
+                showCardContextMenu(card, view) { refreshHomeLocalRowsInPlace() }
+            }
         )
         homeRowsAdapter = rowsAdapter
         rowsRecycler.adapter = rowsAdapter
@@ -379,7 +535,9 @@ class MainActivity : AppCompatActivity() {
 
         val localNow = buildLocalHomeRows()
         if (localNow.isNotEmpty() || cachedHomeCatalogRows.isNotEmpty()) {
-            rowsAdapter.submit(localNow + cachedHomeCatalogRows)
+            val initial = localNow + cachedHomeCatalogRows
+            rowsAdapter.submit(initial)
+            initial.firstOrNull()?.items?.firstOrNull()?.let { updateHero(it) }
         }
 
         loadJob = scope.launch {
@@ -413,24 +571,57 @@ class MainActivity : AppCompatActivity() {
             if (combined.isEmpty()) {
                 heroDesc.text = "Could not reach catalog. Check Wi-Fi connection."
             } else {
-                val first = combined.first().items.first().meta
-                heroTitle.text = first.name
-                heroDesc.text = first.description.ifBlank { "Press OK to view details and load streams." }
+                updateHero(combined.first().items.first())
             }
         }
     }
 
     // =========================================================================
-    // MOVIES / SERIES: Horizontally Scrollable Genre Bar + 5-Column Poster Grid
+    // MOVIES / SERIES: Catalog Source Picker + Genre Bar + Infinite Pagination
     // =========================================================================
 
-    private fun renderBrowseGrid(type: String) {
+    private data class CatalogSourceOption(
+        val label: String,
+        val baseUrl: String,
+        val catalogId: String,
+        val isCinemeta: Boolean
+    )
+
+    private fun renderBrowseGrid(type: String, initialGenre: String = "Popular") {
         contentHost.removeAllViews()
         val genres = listOf(
             "Popular", "Action", "Animation", "Sci-Fi", "Comedy",
             "Drama", "Thriller", "Horror", "Documentary"
         )
-        var selectedGenre = "Popular"
+        var selectedGenre = if (initialGenre in genres) initialGenre else "Popular"
+
+        val sources = buildList {
+            add(
+                CatalogSourceOption(
+                    label = "Cinemeta",
+                    baseUrl = TankStorage.DEFAULT_CINEMETA.removeSuffix("/manifest.json"),
+                    catalogId = "top",
+                    isCinemeta = true
+                )
+            )
+            TankStorage.getAddons(this@MainActivity)
+                .filter { it.manifestUrl != TankStorage.DEFAULT_CINEMETA }
+                .forEach { addon ->
+                    addon.catalogs
+                        .filter { it.type == type }
+                        .forEach { cat ->
+                            add(
+                                CatalogSourceOption(
+                                    label = "${cat.name} (${addon.name})",
+                                    baseUrl = addon.baseUrl,
+                                    catalogId = cat.id,
+                                    isCinemeta = false
+                                )
+                            )
+                        }
+                }
+        }
+        var activeSourceIdx = 0
 
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -438,20 +629,43 @@ class MainActivity : AppCompatActivity() {
             setPadding(pad, UiHelpers.dp(context, 14), pad, UiHelpers.dp(context, 10))
         }
 
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = UiHelpers.dp(context, 8) }
+        }
+
         val header = TextView(this).apply {
             text = if (type == "movie") "Movies" else "Series"
             setTextColor(ThemeColors.TEXT_PRIMARY)
             textSize = 18f
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(0, 0, 0, UiHelpers.dp(context, 8))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
+        headerRow.addView(header)
+
+        val sourceBtn = Button(this).apply {
+            text = "Source: Cinemeta ▾"
+            isAllCaps = false
+            setTextColor(ThemeColors.ACCENT)
+            textSize = 12f
+            background = UiHelpers.focusableBg(context)
+            val h = UiHelpers.dp(context, 11)
+            val v = UiHelpers.dp(context, 5)
+            setPadding(h, v, h, v)
+            visibility = if (sources.size > 1) View.VISIBLE else View.GONE
+        }
+        headerRow.addView(sourceBtn)
+        container.addView(headerRow)
 
         val genreScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = UiHelpers.dp(context, 10) }
+            ).apply { bottomMargin = UiHelpers.dp(context, 9) }
         }
         val genreBar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         genreScroll.addView(genreBar)
@@ -463,9 +677,25 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, 0, 0, UiHelpers.dp(context, 6))
         }
 
-        val gridAdapter = PosterGridAdapter { openDetail(it) }
+        val loadedItems = mutableListOf<MetaItem>()
+        var isLoadingPage = false
+        var hasMorePages = true
+
+        val gridAdapter = PosterGridAdapter(
+            onClick = { openDetail(it) },
+            onFocus = { meta, view ->
+                focusedCardAction = {
+                    showCardContextMenu(RowCard(meta), view) {}
+                }
+            },
+            onLongClick = { meta, view ->
+                showCardContextMenu(RowCard(meta), view) {}
+            }
+        )
+
+        val layoutManager = GridLayoutManager(this, 5)
         val grid = RecyclerView(this).apply {
-            layoutManager = GridLayoutManager(this@MainActivity, 5)
+            this.layoutManager = layoutManager
             adapter = gridAdapter
             setHasFixedSize(true)
             setItemViewCacheSize(15)
@@ -474,8 +704,9 @@ class MainActivity : AppCompatActivity() {
 
         val genreButtons = mutableListOf<Pair<String, Button>>()
 
-        fun fetchGenre(genre: String) {
-            selectedGenre = genre
+        fun updateGenreStyles() {
+            val src = sources[activeSourceIdx]
+            genreScroll.visibility = if (src.isCinemeta) View.VISIBLE else View.GONE
             genreButtons.forEach { (g, b) ->
                 val isSel = g == selectedGenre
                 b.setTextColor(if (isSel) ThemeColors.ACCENT else ThemeColors.TEXT_PRIMARY)
@@ -484,12 +715,77 @@ class MainActivity : AppCompatActivity() {
                     normalColor = if (isSel) ThemeColors.ACCENT_DIM else ThemeColors.BG_SURFACE
                 )
             }
-            statusTv.text = "Loading $genre ${if (type == "movie") "movies" else "series"}..."
-            loadJob?.cancel()
+        }
+
+        fun fetchPage(reset: Boolean) {
+            if (isLoadingPage && !reset) return
+            if (!reset && !hasMorePages) return
+            val src = sources[activeSourceIdx]
+
+            if (reset) {
+                loadJob?.cancel()
+                loadedItems.clear()
+                gridAdapter.submit(emptyList())
+                hasMorePages = true
+                statusTv.text = "Loading ${if (src.isCinemeta) selectedGenre else src.label}..."
+            } else {
+                statusTv.text = "${loadedItems.size} titles • Loading more..."
+            }
+
+            isLoadingPage = true
+            val skipOffset = if (reset) 0 else loadedItems.size
+            val genreArg = if (src.isCinemeta) selectedGenre else null
+
             loadJob = scope.launch {
-                val items = AddonEngine.fetchCatalog(type = type, genre = genre)
-                gridAdapter.submit(items)
-                statusTv.text = if (items.isEmpty()) "No titles found for $genre." else "${items.size} titles"
+                val page = AddonEngine.fetchCatalog(
+                    type = type,
+                    catalogId = src.catalogId,
+                    baseUrl = src.baseUrl,
+                    genre = genreArg,
+                    skip = skipOffset
+                )
+                isLoadingPage = false
+
+                val existingIds = loadedItems.mapTo(HashSet()) { it.id }
+                val fresh = page.filter { it.id !in existingIds }
+                if (fresh.isEmpty()) {
+                    hasMorePages = false
+                } else {
+                    loadedItems.addAll(fresh)
+                    gridAdapter.submit(loadedItems.toList())
+                    if (page.size < 15) hasMorePages = false
+                }
+
+                statusTv.text = if (loadedItems.isEmpty()) {
+                    "No titles found."
+                } else {
+                    "${loadedItems.size} titles • ${src.label}${if (src.isCinemeta) " ($selectedGenre)" else ""}"
+                }
+            }
+        }
+
+        grid.addOnScrollListener(object : RecyclerView.OnScrollListener() {
+            override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
+                if (dy <= 0 || isLoadingPage || !hasMorePages) return
+                val lastVisible = layoutManager.findLastVisibleItemPosition()
+                if (loadedItems.isNotEmpty() && lastVisible >= loadedItems.size - 10) {
+                    fetchPage(reset = false)
+                }
+            }
+        })
+
+        sourceBtn.setOnClickListener {
+            UiHelpers.showTvPickerDialog(
+                context = this,
+                title = "Select Catalog Source",
+                options = sources.map { it.label },
+                selectedIndex = activeSourceIdx,
+                restoreFocusTo = sourceBtn
+            ) { picked ->
+                activeSourceIdx = picked
+                sourceBtn.text = "Source: ${sources[picked].label.take(22)} ▾"
+                updateGenreStyles()
+                fetchPage(reset = true)
             }
         }
 
@@ -506,23 +802,27 @@ class MainActivity : AppCompatActivity() {
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply { rightMargin = UiHelpers.dp(context, 6) }
-                setOnClickListener { fetchGenre(g) }
+                setOnClickListener {
+                    selectedGenre = g
+                    updateGenreStyles()
+                    fetchPage(reset = true)
+                }
             }
             genreButtons.add(g to btn)
             genreBar.addView(btn)
         }
 
-        container.addView(header)
         container.addView(genreScroll)
         container.addView(statusTv)
         container.addView(grid)
         contentHost.addView(container)
 
-        fetchGenre("Popular")
+        updateGenreStyles()
+        fetchPage(reset = true)
     }
 
     // =========================================================================
-    // LIVE TV: OOM-Safe M3U + Stremio TV Addons, Group Picker & Channel Search
+    // LIVE TV: ⭐ Favorites, 🕘 Recent, Logos, Xtream + M3U + Stremio TV Addons
     // =========================================================================
 
     private fun renderLiveTv() {
@@ -565,7 +865,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         val setupBtn = Button(this).apply {
-            text = "Configure M3U (QR)"
+            text = "Setup IPTV (QR)"
             isAllCaps = false
             setTextColor(ThemeColors.TEXT_PRIMARY)
             textSize = 12f
@@ -638,16 +938,34 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, 0, 0, UiHelpers.dp(context, 6))
         }
 
+        var allChannels: List<LiveChannel> = emptyList()
         var visibleChannels: List<LiveChannel> = emptyList()
+        var activeGroup = "All Channels"
+        lateinit var chAdapter: LiveChannelAdapter
 
-        val chAdapter = LiveChannelAdapter { chIndex ->
-            val ch = visibleChannels.getOrNull(chIndex) ?: return@LiveChannelAdapter
-            launchLiveChannel(ch, visibleChannels, chIndex)
+        fun toggleStarInPlace(ch: LiveChannel, adapterPos: Int) {
+            val starred = TankStorage.toggleFavoriteChannel(this, ch.channelKey)
+            UiHelpers.showQuickToast(this, if (starred) "★ Starred ${ch.name}" else "Removed ${ch.name} from Favorites")
+            chAdapter.updateFavorites(TankStorage.getFavoriteChannels(this), adapterPos)
         }
+
+        chAdapter = LiveChannelAdapter(
+            onClick = { chIndex ->
+                val ch = visibleChannels.getOrNull(chIndex) ?: return@LiveChannelAdapter
+                launchLiveChannel(ch, visibleChannels, chIndex)
+            },
+            onFocus = { ch, pos ->
+                focusedCardAction = { toggleStarInPlace(ch, pos) }
+            },
+            onLongClick = { ch, pos ->
+                toggleStarInPlace(ch, pos)
+            }
+        )
+
         val recycler = RecyclerView(this).apply {
             layoutManager = LinearLayoutManager(this@MainActivity)
             adapter = chAdapter
-            setItemViewCacheSize(12)
+            setItemViewCacheSize(14)
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
 
@@ -658,28 +976,49 @@ class MainActivity : AppCompatActivity() {
 
         loadJob = scope.launch {
             val result = LiveTvEngine.loadChannels(this@MainActivity)
-            val all = result.channels
-            if (all.isEmpty()) {
+            allChannels = result.channels
+            if (allChannels.isEmpty()) {
                 statusTv.text = result.errorMessage
-                    ?: "No M3U playlist or Live TV addon configured yet. Go to Account & Addons and scan the QR code to add your M3U URL."
+                    ?: "No Xtream Codes login, M3U playlist, or Live TV addon configured yet. Go to Account & Addons and scan the QR code to add one."
                 return@launch
             }
 
-            val groups = listOf("All Channels") + all.map { it.group }.distinct().sorted()
-            var activeGroup = "All Channels"
+            fun buildGroups(): List<String> {
+                val favs = TankStorage.getFavoriteChannels(this@MainActivity)
+                val recents = TankStorage.getRecentChannels(this@MainActivity)
+                val list = mutableListOf<String>()
+                if (favs.isNotEmpty()) list.add("⭐ Favorites")
+                if (recents.isNotEmpty()) list.add("🕘 Recent")
+                list.add("All Channels")
+                list.addAll(allChannels.map { it.group }.distinct().sorted())
+                return list
+            }
 
             fun applyFilters() {
+                val favs = TankStorage.getFavoriteChannels(this@MainActivity)
+                val recents = TankStorage.getRecentChannels(this@MainActivity)
                 val q = filterInput.text.toString().trim()
-                val byGroup = if (activeGroup == "All Channels") all else all.filter { it.group == activeGroup }
-                visibleChannels = if (q.isBlank()) byGroup else byGroup.filter {
+
+                val baseList = when (activeGroup) {
+                    "⭐ Favorites" -> allChannels.filter { it.channelKey in favs }
+                    "🕘 Recent" -> {
+                        val byKey = allChannels.associateBy { it.channelKey }
+                        recents.mapNotNull { byKey[it] }
+                    }
+                    "All Channels" -> allChannels
+                    else -> allChannels.filter { it.group == activeGroup }
+                }
+
+                visibleChannels = if (q.isBlank()) baseList else baseList.filter {
                     it.name.contains(q, ignoreCase = true) || it.group.contains(q, ignoreCase = true)
                 }
                 groupBtn.text = "Group: $activeGroup ▾"
-                chAdapter.submit(visibleChannels)
-                statusTv.text = "${visibleChannels.size} channels"
+                chAdapter.submit(visibleChannels, favs)
+                statusTv.text = "${visibleChannels.size} channels  •  Press ☰ or hold OK to star ★ Favorite"
             }
 
             groupBtn.setOnClickListener {
+                val groups = buildGroups()
                 val curIdx = groups.indexOf(activeGroup).coerceAtLeast(0)
                 UiHelpers.showTvPickerDialog(
                     context = this@MainActivity,
@@ -714,8 +1053,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun launchLiveChannel(ch: LiveChannel, channelList: List<LiveChannel>, index: Int) {
+        TankStorage.recordRecentChannel(this, ch.channelKey)
+
         if (ch.url.startsWith("http", ignoreCase = true)) {
-            val singleStream = listOf(StreamItem("Live TV", ch.name, ch.url, null, emptyMap(), resolution = "LIVE"))
+            val singleStream = listOf(
+                StreamItem("Live TV", ch.name, ch.url, null, ch.headers, resolution = "LIVE")
+            )
             val sessionId = PlaybackSessionStore.put(
                 streams = singleStream,
                 liveChannels = channelList,
@@ -723,8 +1066,9 @@ class MainActivity : AppCompatActivity() {
             )
             startActivity(
                 Intent(this, PlayerActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                     .putExtra("sessionId", sessionId)
-                    .putExtra("contentId", "livetv_${ch.name.hashCode()}")
+                    .putExtra("contentId", "livetv_${ch.channelKey.hashCode()}")
                     .putExtra("type", "live")
                     .putExtra("contentName", ch.name)
                     .putExtra("displayTitle", "LIVE  •  ${ch.name}")
@@ -734,15 +1078,14 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        // Resolve Stremio Live TV addon channel streams
         val chId = ch.addonChannelId ?: return
         val chType = ch.addonType ?: "tv"
-        Toast.makeText(this, "Loading ${ch.name}...", Toast.LENGTH_SHORT).show()
+        UiHelpers.showQuickToast(this, "Loading ${ch.name}...")
         scope.launch {
             val streams = AddonEngine.fetchStreams(this@MainActivity, chType, chId)
                 .filter { !it.url.isNullOrBlank() }
             if (streams.isEmpty()) {
-                Toast.makeText(this@MainActivity, "No playable live stream returned for ${ch.name}", Toast.LENGTH_LONG).show()
+                UiHelpers.showQuickToast(this@MainActivity, "No playable live stream returned for ${ch.name}", long = true)
                 return@launch
             }
             val sessionId = PlaybackSessionStore.put(
@@ -752,6 +1095,7 @@ class MainActivity : AppCompatActivity() {
             )
             startActivity(
                 Intent(this@MainActivity, PlayerActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                     .putExtra("sessionId", sessionId)
                     .putExtra("contentId", "livetv_$chId")
                     .putExtra("type", "live")
@@ -850,7 +1194,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // YOUTUBE: Built-In Ad-Free YouTube Hub + Fixed SmartTube Launcher
+    // YOUTUBE: Built-In Ad-Free YouTube Hub (SponsorBlock + History + SmartTube)
     // =========================================================================
 
     private fun renderYouTube() {
@@ -877,7 +1221,6 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
 
-        // Auto-detect SmartTube (org.smarttube.* + legacy + Leanback + Intent query)
         val installedClients = SmartTubeHelper.findInstalledClients(this)
         val preferredClient = SmartTubeHelper.findPreferredSmartTube(this)
         if (preferredClient != null) {
@@ -909,7 +1252,6 @@ class MainActivity : AppCompatActivity() {
         }
         container.addView(headerRow)
 
-        // Search Bar
         val searchRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -945,9 +1287,9 @@ class MainActivity : AppCompatActivity() {
         searchRow.addView(searchGoBtn)
         container.addView(searchRow)
 
-        // Category Pills
         val categories = listOf(
             "Trending" to "Trending",
+            "Recent" to "__RECENT__",
             "Trailers" to "official movie trailers 2026",
             "Tech" to "tech reviews",
             "Gaming" to "gaming highlights",
@@ -993,13 +1335,24 @@ class MainActivity : AppCompatActivity() {
                     normalColor = if (isSel) ThemeColors.ACCENT_DIM else ThemeColors.BG_SURFACE
                 )
             }
-            statusTv.text = "Loading $label..."
             loadJob?.cancel()
+            if (query == "__RECENT__") {
+                val history = TankStorage.getYouTubeHistory(this)
+                ytAdapter.submit(history)
+                statusTv.text = if (history.isEmpty()) {
+                    "No recently watched YouTube videos yet."
+                } else {
+                    "${history.size} recently watched videos"
+                }
+                return
+            }
+
+            statusTv.text = "Loading $label..."
             loadJob = scope.launch {
                 val (videos, err) = YouTubeEngine.fetchCategoryOrSearch(query)
                 ytAdapter.submit(videos)
                 statusTv.text = when {
-                    videos.isNotEmpty() -> "${videos.size} videos • Press OK to play ad-free inside Nuvio Tank"
+                    videos.isNotEmpty() -> "${videos.size} videos • Ad-free + SponsorBlock inside Nuvio Tank"
                     !err.isNullOrBlank() -> "YouTube error: $err"
                     else -> "No videos found for \"$query\"."
                 }
@@ -1046,28 +1399,31 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun playYouTubeVideo(video: YouTubeVideoItem) {
-        Toast.makeText(this, "Extracting stream for ${video.title.take(36)}...", Toast.LENGTH_SHORT).show()
+        TankStorage.recordYouTubeHistory(this, video)
+        UiHelpers.showQuickToast(this, "Extracting stream for ${video.title.take(36)}...")
         scope.launch {
             val resolved = YouTubeEngine.resolvePlayback(this@MainActivity, video.videoId)
             if (resolved.streams.isEmpty()) {
                 if (SmartTubeHelper.openVideoInClient(this@MainActivity, video.videoId)) {
-                    Toast.makeText(this@MainActivity, "Opening in SmartTube...", Toast.LENGTH_SHORT).show()
+                    UiHelpers.showQuickToast(this@MainActivity, "Opening in SmartTube...")
                 } else {
-                    Toast.makeText(
+                    UiHelpers.showQuickToast(
                         this@MainActivity,
                         "Could not play video: ${resolved.error ?: "unknown error"}",
-                        Toast.LENGTH_LONG
-                    ).show()
+                        long = true
+                    )
                 }
                 return@launch
             }
             val sessionId = PlaybackSessionStore.put(
                 streams = resolved.streams,
                 externalSubs = resolved.subtitles,
-                youtubeVideoId = resolved.videoId
+                youtubeVideoId = resolved.videoId,
+                relatedYouTubeVideos = resolved.relatedVideos
             )
             startActivity(
                 Intent(this@MainActivity, PlayerActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                     .putExtra("sessionId", sessionId)
                     .putExtra("contentId", "yt_${resolved.videoId}")
                     .putExtra("type", "youtube")
@@ -1129,7 +1485,15 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, 0, 0, UiHelpers.dp(context, 8))
         }
 
-        val gridAdapter = PosterGridAdapter { openDetail(it) }
+        val gridAdapter = PosterGridAdapter(
+            onClick = { openDetail(it) },
+            onFocus = { meta, view ->
+                focusedCardAction = { showCardContextMenu(RowCard(meta), view) {} }
+            },
+            onLongClick = { meta, view ->
+                showCardContextMenu(RowCard(meta), view) {}
+            }
+        )
         val grid = RecyclerView(this).apply {
             layoutManager = GridLayoutManager(this@MainActivity, 5)
             adapter = gridAdapter
@@ -1184,7 +1548,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // LIBRARY: Saved Watchlist
+    // LIBRARY: Saved Watchlist with ☰ Context Menu
     // =========================================================================
 
     private fun renderLibrary() {
@@ -1214,7 +1578,17 @@ class MainActivity : AppCompatActivity() {
             }
             container.addView(empty)
         } else {
-            val gridAdapter = PosterGridAdapter { openDetail(it) }
+            val gridAdapter = PosterGridAdapter(
+                onClick = { openDetail(it) },
+                onFocus = { meta, view ->
+                    focusedCardAction = {
+                        showCardContextMenu(RowCard(meta), view) { renderLibrary() }
+                    }
+                },
+                onLongClick = { meta, view ->
+                    showCardContextMenu(RowCard(meta), view) { renderLibrary() }
+                }
+            )
             gridAdapter.submit(lib.map { MetaItem(it.id, it.type, it.name, it.poster, releaseInfo = it.releaseInfo) })
             val grid = RecyclerView(this).apply {
                 layoutManager = GridLayoutManager(this@MainActivity, 5)
@@ -1227,10 +1601,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // ACCOUNT & ADDONS: QR Code Phone Setup + Nuvio Cloud Sync + Addon List
+    // ACCOUNT & ADDONS: QR Setup (Only Here) + Scroll-Preserving Reorder / Remove
     // =========================================================================
 
-    private fun renderAddons() {
+    private fun renderAddons(restoreScrollY: Int = 0, restoreFocusKey: String? = null) {
         contentHost.removeAllViews()
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1255,13 +1629,13 @@ class MainActivity : AppCompatActivity() {
         }
 
         leftCard.addView(TextView(this).apply {
-            text = "Phone QR Setup"
+            text = "Phone QR Companion"
             setTextColor(ThemeColors.TEXT_PRIMARY)
             textSize = 15.5f
             typeface = Typeface.DEFAULT_BOLD
         })
         leftCard.addView(TextView(this).apply {
-            text = "Scan on Wi-Fi to sign into Nuvio, paste AIOStreams/Addons, or add an M3U playlist"
+            text = "Scan on Wi-Fi to cast videos, sign into Nuvio, add Addons, Xtream/M3U, or backup"
             setTextColor(ThemeColors.TEXT_SECONDARY)
             textSize = 11f
             gravity = Gravity.CENTER
@@ -1304,7 +1678,7 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { showManualAddonDialog(this) }
         })
 
-        // Right Column: Nuvio Cloud Account Card + Installed Addons
+        // Right Column: Nuvio Cloud Card + Reorderable Installed Addons
         val rightCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
@@ -1381,10 +1755,11 @@ class MainActivity : AppCompatActivity() {
                         ) { picked ->
                             val prof = account.profiles[picked]
                             TankStorage.saveAccountSession(this@MainActivity, account.copy(activeProfileIndex = prof.profileIndex))
-                            Toast.makeText(this@MainActivity, "Syncing ${prof.name}...", Toast.LENGTH_SHORT).show()
+                            updateClockAndProfile()
+                            UiHelpers.showQuickToast(this@MainActivity, "Syncing ${prof.name}...")
                             scope.launch {
                                 val res = NuvioCloudSync.syncAll(this@MainActivity)
-                                Toast.makeText(this@MainActivity, res.summary, Toast.LENGTH_LONG).show()
+                                UiHelpers.showQuickToast(this@MainActivity, res.summary, long = true)
                                 renderAddons()
                             }
                         }
@@ -1402,10 +1777,10 @@ class MainActivity : AppCompatActivity() {
                 val v = UiHelpers.dp(context, 6)
                 setPadding(h, v, h, v)
                 setOnClickListener {
-                    Toast.makeText(this@MainActivity, "Syncing Nuvio Cloud...", Toast.LENGTH_SHORT).show()
+                    UiHelpers.showQuickToast(this@MainActivity, "Syncing Nuvio Cloud...")
                     scope.launch {
                         val res = NuvioCloudSync.syncAll(this@MainActivity)
-                        Toast.makeText(this@MainActivity, res.summary, Toast.LENGTH_LONG).show()
+                        UiHelpers.showQuickToast(this@MainActivity, res.summary, long = true)
                         renderAddons()
                     }
                 }
@@ -1415,9 +1790,9 @@ class MainActivity : AppCompatActivity() {
 
         val addons = TankStorage.getAddons(this)
         rightCol.addView(TextView(this).apply {
-            text = "Installed Addons (${addons.size})"
+            text = "Installed Addons (${addons.size})  •  Order = Stream Priority"
             setTextColor(ThemeColors.TEXT_PRIMARY)
-            textSize = 16f
+            textSize = 15f
             typeface = Typeface.DEFAULT_BOLD
             setPadding(0, 0, 0, UiHelpers.dp(context, 8))
         })
@@ -1426,8 +1801,9 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
         val listBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val focusTargets = HashMap<String, View>()
 
-        addons.forEach { addon ->
+        addons.forEachIndexed { idx, addon ->
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -1472,21 +1848,71 @@ class MainActivity : AppCompatActivity() {
             })
             row.addView(info)
 
+            if (idx > 0) {
+                val upKey = "up_${addon.manifestUrl}"
+                val upBtn = Button(this).apply {
+                    text = "↑"
+                    setTextColor(ThemeColors.TEXT_PRIMARY)
+                    textSize = 12f
+                    background = UiHelpers.focusableBg(context)
+                    val h = UiHelpers.dp(context, 10)
+                    val v = UiHelpers.dp(context, 6)
+                    setPadding(h, v, h, v)
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { rightMargin = UiHelpers.dp(context, 5) }
+                    setOnClickListener {
+                        val sy = scroll.scrollY
+                        TankStorage.moveAddon(this@MainActivity, addon.manifestUrl, -1)
+                        renderAddons(restoreScrollY = sy, restoreFocusKey = upKey)
+                    }
+                }
+                focusTargets[upKey] = upBtn
+                row.addView(upBtn)
+            }
+
+            if (idx < addons.lastIndex) {
+                val dnKey = "dn_${addon.manifestUrl}"
+                val dnBtn = Button(this).apply {
+                    text = "↓"
+                    setTextColor(ThemeColors.TEXT_PRIMARY)
+                    textSize = 12f
+                    background = UiHelpers.focusableBg(context)
+                    val h = UiHelpers.dp(context, 10)
+                    val v = UiHelpers.dp(context, 6)
+                    setPadding(h, v, h, v)
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { rightMargin = UiHelpers.dp(context, 5) }
+                    setOnClickListener {
+                        val sy = scroll.scrollY
+                        TankStorage.moveAddon(this@MainActivity, addon.manifestUrl, +1)
+                        renderAddons(restoreScrollY = sy, restoreFocusKey = dnKey)
+                    }
+                }
+                focusTargets[dnKey] = dnBtn
+                row.addView(dnBtn)
+            }
+
             if (addon.manifestUrl != TankStorage.DEFAULT_CINEMETA) {
-                row.addView(Button(this).apply {
+                val rmBtn = Button(this).apply {
                     text = "Remove"
                     isAllCaps = false
                     setTextColor(Color.WHITE)
                     textSize = 11.5f
                     background = UiHelpers.focusableBg(context, normalColor = ThemeColors.DANGER)
-                    val h = UiHelpers.dp(context, 12)
+                    val h = UiHelpers.dp(context, 11)
                     val v = UiHelpers.dp(context, 6)
                     setPadding(h, v, h, v)
                     setOnClickListener {
+                        val sy = scroll.scrollY
+                        val neighborUrl = addons.getOrNull(idx + 1)?.manifestUrl
+                            ?: addons.getOrNull(idx - 1)?.manifestUrl
                         TankStorage.removeAddon(this@MainActivity, addon.manifestUrl)
-                        renderAddons()
+                        renderAddons(restoreScrollY = sy, restoreFocusKey = neighborUrl?.let { "dn_$it" })
                     }
-                })
+                }
+                row.addView(rmBtn)
             }
             listBox.addView(row)
         }
@@ -1497,6 +1923,13 @@ class MainActivity : AppCompatActivity() {
         root.addView(leftCard)
         root.addView(rightCol)
         contentHost.addView(root)
+
+        if (restoreScrollY > 0 || restoreFocusKey != null) {
+            scroll.post {
+                scroll.scrollTo(0, restoreScrollY)
+                restoreFocusKey?.let { focusTargets[it]?.requestFocus() }
+            }
+        }
     }
 
     // =========================================================================
@@ -1603,6 +2036,15 @@ class MainActivity : AppCompatActivity() {
             refresh()
         }
 
+        addSettingRow(
+            "Bluetooth / FFmpeg Audio Priority",
+            "FFmpeg Preferred decodes 5.1/7.1 EAC3/AC3/DTS to stereo PCM cleanly over Bluetooth",
+            { if (TankStorage.getSettings(this).preferFfmpegAudio) "FFmpeg Preferred" else "System Codec First" }
+        ) { _, refresh ->
+            TankStorage.updateSettings(this) { it.copy(preferFfmpegAudio = !it.preferFfmpegAudio) }
+            refresh()
+        }
+
         val subLangs = listOf(
             "en" to "English",
             "off" to "Off (Disabled)",
@@ -1672,6 +2114,55 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        addSettingRow(
+            "Subtitle Font Weight",
+            "Bold captions improve readability on monitors from across the room",
+            { if (TankStorage.getSettings(this).subtitleBold) "Bold" else "Regular" }
+        ) { _, refresh ->
+            TankStorage.updateSettings(this) { it.copy(subtitleBold = !it.subtitleBold) }
+            refresh()
+        }
+
+        val subPositions = listOf("Low", "Standard", "Raised")
+        addSettingRow(
+            "Subtitle Vertical Position",
+            "Adjusts how high captions sit above the bottom edge",
+            { subPositions.getOrElse(TankStorage.getSettings(this).subtitleBottomMarginLevel) { "Standard" } }
+        ) { row, refresh ->
+            val curIdx = TankStorage.getSettings(this).subtitleBottomMarginLevel.coerceIn(0, 2)
+            UiHelpers.showTvPickerDialog(this, "Subtitle Position", subPositions, curIdx, row) { idx ->
+                TankStorage.updateSettings(this) { it.copy(subtitleBottomMarginLevel = idx) }
+                refresh()
+            }
+        }
+
+        addSettingRow(
+            "Skip Intro / Recap (IntroDB)",
+            "Shows a Skip Intro pill during TV & movie opening sequences",
+            { if (TankStorage.getSettings(this).enableSkipIntro) "ON" else "OFF" }
+        ) { _, refresh ->
+            TankStorage.updateSettings(this) { it.copy(enableSkipIntro = !it.enableSkipIntro) }
+            refresh()
+        }
+
+        addSettingRow(
+            "Auto-Skip Intros",
+            "Automatically jumps past intros & recaps without pressing a button",
+            { if (TankStorage.getSettings(this).autoSkipIntro) "ON" else "OFF" }
+        ) { _, refresh ->
+            TankStorage.updateSettings(this) { it.copy(autoSkipIntro = !it.autoSkipIntro) }
+            refresh()
+        }
+
+        addSettingRow(
+            "YouTube SponsorBlock",
+            "Automatically skips sponsored segments & self-promos in built-in YouTube",
+            { if (TankStorage.getSettings(this).enableSponsorBlock) "ON" else "OFF" }
+        ) { _, refresh ->
+            TankStorage.updateSettings(this) { it.copy(enableSponsorBlock = !it.enableSponsorBlock) }
+            refresh()
+        }
+
         val volPresets = listOf(25, 50, 75, 100, 125, 150, 175, 200)
         addSettingRow(
             "Default App Volume (Bluetooth-Safe)",
@@ -1720,6 +2211,15 @@ class MainActivity : AppCompatActivity() {
         }
 
         addSettingRow(
+            "Nuvio Cloud Write-Back (Opt-In)",
+            "When ON, also pushes Library & Watch Progress changes back to Nuvio Cloud",
+            { if (TankStorage.getSettings(this).cloudPushEnabled) "ON" else "OFF" }
+        ) { _, refresh ->
+            TankStorage.updateSettings(this) { it.copy(cloudPushEnabled = !it.cloudPushEnabled) }
+            refresh()
+        }
+
+        addSettingRow(
             "Playback Engine",
             "Internal ExoPlayer includes FFmpeg audio, 0–200% volume & clean subtitles",
             { if (TankStorage.getSettings(this).useExternalPlayer) "External Player" else "Internal ExoPlayer" }
@@ -1735,7 +2235,7 @@ class MainActivity : AppCompatActivity() {
         ) { _, _ ->
             Coil.imageLoader(this).memoryCache?.clear()
             LiveTvEngine.clearCache()
-            Toast.makeText(this, "Caches cleared", Toast.LENGTH_SHORT).show()
+            UiHelpers.showQuickToast(this, "Caches cleared")
         }
 
         val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
@@ -1744,7 +2244,7 @@ class MainActivity : AppCompatActivity() {
         val totalMb = mi.totalMem / (1024 * 1024)
 
         col.addView(TextView(this).apply {
-            text = "Device: ${Build.MODEL} • Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) • RAM: ${availMb}MB free / ${totalMb}MB total • Nuvio Tank v0.4"
+            text = "Device: ${Build.MODEL} • Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) • RAM: ${availMb}MB free / ${totalMb}MB total • Nuvio Tank v0.5"
             setTextColor(ThemeColors.TEXT_SECONDARY)
             textSize = 11f
             setPadding(UiHelpers.dp(context, 4), UiHelpers.dp(context, 12), 0, 0)
@@ -1755,7 +2255,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // Helpers: Detail Navigation, Config Server, Dark Manual Addon Dialog
+    // Helpers: Detail Nav, Phone Server + Remote Cast, Manual Addon Dialog
     // =========================================================================
 
     private fun openDetail(item: MetaItem) {
@@ -1768,18 +2268,88 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    private fun handleRemoteCast(rawUrl: String) {
+        val url = rawUrl.trim()
+        UiHelpers.showQuickToast(this, "Launching cast from phone...")
+        if (YouTubeEngine.isYouTubeUrl(url)) {
+            scope.launch {
+                val resolved = YouTubeEngine.resolvePlayback(this@MainActivity, url)
+                if (resolved.streams.isEmpty()) {
+                    val vid = YouTubeEngine.extractVideoId(url)
+                    if (!SmartTubeHelper.openVideoInClient(this@MainActivity, vid)) {
+                        UiHelpers.showQuickToast(this@MainActivity, "Cast failed: ${resolved.error ?: "unavailable"}", long = true)
+                    }
+                    return@launch
+                }
+                TankStorage.recordYouTubeHistory(
+                    this@MainActivity,
+                    YouTubeVideoItem(
+                        videoId = resolved.videoId,
+                        url = "https://www.youtube.com/watch?v=${resolved.videoId}",
+                        title = resolved.title,
+                        channelName = resolved.channelName,
+                        thumbnailUrl = resolved.thumbnailUrl,
+                        durationSec = resolved.durationSec,
+                        metaLine = "Cast from phone",
+                        isLive = resolved.isLive
+                    )
+                )
+                val sessionId = PlaybackSessionStore.put(
+                    streams = resolved.streams,
+                    externalSubs = resolved.subtitles,
+                    youtubeVideoId = resolved.videoId,
+                    relatedYouTubeVideos = resolved.relatedVideos
+                )
+                startActivity(
+                    Intent(this@MainActivity, PlayerActivity::class.java)
+                        .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                        .putExtra("sessionId", sessionId)
+                        .putExtra("contentId", "yt_${resolved.videoId}")
+                        .putExtra("type", "youtube")
+                        .putExtra("contentName", resolved.title)
+                        .putExtra("displayTitle", resolved.title)
+                        .putExtra("isLiveTv", resolved.isLive)
+                        .putExtra("streamIndex", 0)
+                )
+            }
+        } else {
+            val isLive = url.lowercase().contains(".m3u8") || url.lowercase().endsWith(".ts")
+            val castStream = listOf(StreamItem("Remote Cast", url.substringAfterLast("/").ifBlank { "Cast Stream" }, url, null, emptyMap()))
+            val sessionId = PlaybackSessionStore.put(streams = castStream)
+            startActivity(
+                Intent(this, PlayerActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    .putExtra("sessionId", sessionId)
+                    .putExtra("contentId", "cast_${url.hashCode()}")
+                    .putExtra("type", if (isLive) "live" else "movie")
+                    .putExtra("contentName", "Remote Cast")
+                    .putExtra("displayTitle", "Cast • ${url.substringAfterLast("/").take(42)}")
+                    .putExtra("isLiveTv", isLive)
+                    .putExtra("streamIndex", 0)
+            )
+        }
+    }
+
     private fun startConfigServer() {
         serverIp = UiHelpers.getLocalIpAddress()
         scope.launch(Dispatchers.IO) {
             val result = runCatching {
-                PhoneConfigServer(this@MainActivity, 8765) {
-                    runOnUiThread {
-                        Toast.makeText(this@MainActivity, "Updated from phone", Toast.LENGTH_SHORT).show()
-                        if (activeSection == Section.ADDONS || activeSection == Section.SETTINGS) {
-                            renderCurrentSection()
+                PhoneConfigServer(
+                    context = this@MainActivity,
+                    port = 8765,
+                    onConfigChanged = {
+                        runOnUiThread {
+                            updateClockAndProfile()
+                            UiHelpers.showQuickToast(this@MainActivity, "Updated from phone")
+                            if (activeSection == Section.ADDONS || activeSection == Section.SETTINGS || activeSection == Section.LIVE_TV) {
+                                renderCurrentSection()
+                            }
                         }
+                    },
+                    onRemoteCast = { castUrl ->
+                        runOnUiThread { handleRemoteCast(castUrl) }
                     }
-                }.also { it.start() }
+                ).also { it.start() }
             }
             withContext(Dispatchers.Main) {
                 result.onSuccess {
@@ -1797,14 +2367,14 @@ class MainActivity : AppCompatActivity() {
         val clean = rawUrl.trim()
             .replaceFirst(Regex("^stremio://", RegexOption.IGNORE_CASE), "https://")
         if (!clean.startsWith("http")) {
-            Toast.makeText(this, "URL must start with https:// or stremio://", Toast.LENGTH_SHORT).show()
+            UiHelpers.showQuickToast(this, "URL must start with https:// or stremio://")
             return
         }
-        Toast.makeText(this, "Installing addon...", Toast.LENGTH_SHORT).show()
+        UiHelpers.showQuickToast(this, "Installing addon...")
         scope.launch(Dispatchers.IO) {
             val added = TankStorage.addAddon(this@MainActivity, clean)
             withContext(Dispatchers.Main) {
-                Toast.makeText(this@MainActivity, "Installed: ${added.name}", Toast.LENGTH_LONG).show()
+                UiHelpers.showQuickToast(this@MainActivity, "Installed: ${added.name}", long = true)
                 if (activeSection == Section.ADDONS) renderAddons()
             }
         }
@@ -1886,16 +2456,18 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
         runCatching { unregisterReceiver(adbAddonReceiver) }
         server?.stop()
+        clockJob?.cancel()
         scope.cancel()
     }
 
     // =========================================================================
-    // Adapters: Home Rows, Poster Grid, Live TV, Calendar, YouTube Grid
+    // Adapters: Home Rows, Poster Grid, Live TV (w/ Logos & Stars), Calendar, YouTube
     // =========================================================================
 
     private class HomeRowsAdapter(
-        private val onFocus: (RowCard) -> Unit,
-        private val onClick: (RowCard) -> Unit
+        private val onFocus: (RowCard, View) -> Unit,
+        private val onClick: (RowCard) -> Unit,
+        private val onLongClick: (RowCard, View) -> Unit
     ) : RecyclerView.Adapter<HomeRowsAdapter.RowVH>() {
 
         private var rows: List<HomeRow> = emptyList()
@@ -1919,7 +2491,7 @@ class MainActivity : AppCompatActivity() {
                 layoutParams = RecyclerView.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = UiHelpers.dp(ctx, 14) }
+                ).apply { bottomMargin = UiHelpers.dp(ctx, 13) }
             }
             val tv = TextView(ctx).apply {
                 setTextColor(ThemeColors.TEXT_PRIMARY)
@@ -1927,7 +2499,7 @@ class MainActivity : AppCompatActivity() {
                 typeface = Typeface.DEFAULT_BOLD
                 setPadding(UiHelpers.dp(ctx, 4), 0, 0, UiHelpers.dp(ctx, 6))
             }
-            val cardAdapter = HorizontalCardAdapter(onFocus, onClick)
+            val cardAdapter = HorizontalCardAdapter(onFocus, onClick, onLongClick)
             val rv = RecyclerView(ctx).apply {
                 layoutManager = LinearLayoutManager(ctx, LinearLayoutManager.HORIZONTAL, false)
                 adapter = cardAdapter
@@ -1953,8 +2525,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private class HorizontalCardAdapter(
-        private val onFocus: (RowCard) -> Unit,
-        private val onClick: (RowCard) -> Unit
+        private val onFocus: (RowCard, View) -> Unit,
+        private val onClick: (RowCard) -> Unit,
+        private val onLongClick: (RowCard, View) -> Unit
     ) : RecyclerView.Adapter<HorizontalCardAdapter.CardVH>() {
 
         private var items: List<RowCard> = emptyList()
@@ -1974,7 +2547,7 @@ class MainActivity : AppCompatActivity() {
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): CardVH {
             val ctx = parent.context
-            val cardW = UiHelpers.dp(ctx, 122)
+            val cardW = UiHelpers.dp(ctx, 120)
             val card = LinearLayout(ctx).apply {
                 orientation = LinearLayout.VERTICAL
                 background = UiHelpers.focusableBg(ctx)
@@ -1991,7 +2564,7 @@ class MainActivity : AppCompatActivity() {
                 setBackgroundColor(Color.parseColor("#141724"))
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
-                    UiHelpers.dp(ctx, 162)
+                    UiHelpers.dp(ctx, 158)
                 )
             }
             val progTrack = FrameLayout(ctx).apply {
@@ -2034,7 +2607,7 @@ class MainActivity : AppCompatActivity() {
             val prog = item.progress
             if (prog != null && prog.progressPercent > 0) {
                 holder.progTrack.visibility = View.VISIBLE
-                val fullW = UiHelpers.dp(holder.card.context, 112)
+                val fullW = UiHelpers.dp(holder.card.context, 110)
                 holder.progFill.layoutParams = FrameLayout.LayoutParams(
                     (fullW * prog.progressPercent / 100).coerceAtLeast(UiHelpers.dp(holder.card.context, 6)),
                     ViewGroup.LayoutParams.MATCH_PARENT
@@ -2042,15 +2615,21 @@ class MainActivity : AppCompatActivity() {
             } else {
                 holder.progTrack.visibility = View.GONE
             }
-            holder.card.setOnFocusChangeListener { _, hasFocus ->
-                if (hasFocus) onFocus(item)
+            holder.card.setOnFocusChangeListener { v, hasFocus ->
+                if (hasFocus) onFocus(item, v)
             }
             holder.card.setOnClickListener { onClick(item) }
+            holder.card.setOnLongClickListener { v ->
+                onLongClick(item, v)
+                true
+            }
         }
     }
 
     private class PosterGridAdapter(
-        private val onClick: (MetaItem) -> Unit
+        private val onClick: (MetaItem) -> Unit,
+        private val onFocus: (MetaItem, View) -> Unit = { _, _ -> },
+        private val onLongClick: (MetaItem, View) -> Unit = { _, _ -> }
     ) : RecyclerView.Adapter<PosterGridAdapter.VH>() {
 
         private var items: List<MetaItem> = emptyList()
@@ -2108,23 +2687,45 @@ class MainActivity : AppCompatActivity() {
                 size(220, 330)
                 crossfade(false)
             }
+            holder.card.setOnFocusChangeListener { v, hasFocus ->
+                if (hasFocus) onFocus(item, v)
+            }
             holder.card.setOnClickListener { onClick(item) }
+            holder.card.setOnLongClickListener { v ->
+                onLongClick(item, v)
+                true
+            }
         }
     }
 
     private class LiveChannelAdapter(
-        private val onClick: (Int) -> Unit
+        private val onClick: (Int) -> Unit,
+        private val onFocus: (LiveChannel, Int) -> Unit,
+        private val onLongClick: (LiveChannel, Int) -> Unit
     ) : RecyclerView.Adapter<LiveChannelAdapter.VH>() {
 
         private var items: List<LiveChannel> = emptyList()
+        private var favorites: Set<String> = emptySet()
 
-        fun submit(newItems: List<LiveChannel>) {
+        fun submit(newItems: List<LiveChannel>, favKeys: Set<String>) {
             items = newItems
+            favorites = favKeys
             notifyDataSetChanged()
         }
 
-        class VH(val row: LinearLayout, val nameTv: TextView, val groupTv: TextView) :
-            RecyclerView.ViewHolder(row)
+        fun updateFavorites(favKeys: Set<String>, changedPos: Int) {
+            favorites = favKeys
+            if (changedPos in items.indices) notifyItemChanged(changedPos)
+            else notifyDataSetChanged()
+        }
+
+        class VH(
+            val row: LinearLayout,
+            val logoIv: ImageView,
+            val starTv: TextView,
+            val nameTv: TextView,
+            val groupTv: TextView
+        ) : RecyclerView.ViewHolder(row)
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
             val ctx = parent.context
@@ -2133,11 +2734,26 @@ class MainActivity : AppCompatActivity() {
                 gravity = Gravity.CENTER_VERTICAL
                 background = UiHelpers.focusableBg(ctx)
                 isFocusable = true
-                val p = UiHelpers.dp(ctx, 11)
-                setPadding(p, UiHelpers.dp(ctx, 9), p, UiHelpers.dp(ctx, 9))
+                val p = UiHelpers.dp(ctx, 10)
+                setPadding(p, UiHelpers.dp(ctx, 8), p, UiHelpers.dp(ctx, 8))
                 layoutParams = RecyclerView.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply { bottomMargin = UiHelpers.dp(ctx, 6) }
+            }
+            val logoIv = ImageView(ctx).apply {
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                setBackgroundColor(Color.parseColor("#131622"))
+                layoutParams = LinearLayout.LayoutParams(
+                    UiHelpers.dp(ctx, 40),
+                    UiHelpers.dp(ctx, 28)
+                ).apply { rightMargin = UiHelpers.dp(ctx, 10) }
+            }
+            val starTv = TextView(ctx).apply {
+                text = "★"
+                setTextColor(ThemeColors.BADGE_WARN_TEXT)
+                textSize = 13f
+                visibility = View.GONE
+                setPadding(0, 0, UiHelpers.dp(ctx, 6), 0)
             }
             val nameTv = TextView(ctx).apply {
                 setTextColor(ThemeColors.TEXT_PRIMARY)
@@ -2152,9 +2768,11 @@ class MainActivity : AppCompatActivity() {
                 textSize = 11f
                 setPadding(UiHelpers.dp(ctx, 10), 0, 0, 0)
             }
+            row.addView(logoIv)
+            row.addView(starTv)
             row.addView(nameTv)
             row.addView(groupTv)
-            return VH(row, nameTv, groupTv)
+            return VH(row, logoIv, starTv, nameTv, groupTv)
         }
 
         override fun getItemCount(): Int = items.size
@@ -2163,7 +2781,27 @@ class MainActivity : AppCompatActivity() {
             val ch = items[position]
             holder.nameTv.text = ch.name
             holder.groupTv.text = ch.group
+            holder.starTv.visibility = if (ch.channelKey in favorites) View.VISIBLE else View.GONE
+
+            if (!ch.logo.isNullOrBlank()) {
+                holder.logoIv.visibility = View.VISIBLE
+                holder.logoIv.load(ch.logo) {
+                    size(96, 64)
+                    crossfade(false)
+                }
+            } else {
+                holder.logoIv.setImageDrawable(null)
+                holder.logoIv.visibility = View.GONE
+            }
+
+            holder.row.setOnFocusChangeListener { _, hasFocus ->
+                if (hasFocus) onFocus(ch, position)
+            }
             holder.row.setOnClickListener { onClick(position) }
+            holder.row.setOnLongClickListener {
+                onLongClick(ch, position)
+                true
+            }
         }
     }
 

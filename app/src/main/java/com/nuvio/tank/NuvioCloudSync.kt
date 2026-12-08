@@ -37,8 +37,9 @@ object NuvioCloudSync {
             NetworkClient.httpClient.newCall(req).execute().use { resp ->
                 val text = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    val err = runCatching { JSONObject(text).optString("error_description", JSONObject(text).optString("msg", text)) }
-                        .getOrDefault("HTTP ${resp.code}")
+                    val err = runCatching {
+                        JSONObject(text).optString("error_description", JSONObject(text).optString("msg", text))
+                    }.getOrDefault("HTTP ${resp.code}")
                     return SyncResult(false, "Sign-in failed: $err")
                 }
                 val json = JSONObject(text)
@@ -88,10 +89,10 @@ object NuvioCloudSync {
         var session = TankStorage.getAccountSession(context)
             ?: return SyncResult(false, "Not signed in to a Nuvio account.")
 
-        // 1. Pull profiles (refresh token once if 401)
         var profilesResp = postRpc(session.accessToken, "sync_pull_profiles", null)
         if (profilesResp.first == 401) {
-            session = refreshTokenIfNeeded(context, session) ?: return SyncResult(false, "Session expired — please sign in again.")
+            session = refreshTokenIfNeeded(context, session)
+                ?: return SyncResult(false, "Session expired — please sign in again.")
             profilesResp = postRpc(session.accessToken, "sync_pull_profiles", null)
         }
 
@@ -117,7 +118,7 @@ object NuvioCloudSync {
         session = session.copy(activeProfileIndex = activeProfile.profileIndex, profiles = finalProfiles)
         TankStorage.saveAccountSession(context, session)
 
-        // 2. Pull Addons for active profile (or profile 1 if shared)
+        // 2. Pull Addons
         val addonProfileId = if (activeProfile.usesPrimaryAddons) 1 else activeProfile.profileIndex
         var syncedAddons = 0
         val addonReq = Request.Builder()
@@ -244,6 +245,73 @@ object NuvioCloudSync {
 
     suspend fun syncAll(context: Context): SyncResult = withContext(Dispatchers.IO) {
         syncAllSync(context)
+    }
+
+    // Opt-in async push (strictly disabled unless user turns on Cloud Write-Back in Settings)
+    fun pushWatchProgressAsync(context: Context, progress: WatchProgress) {
+        val appCtx = context.applicationContext
+        if (!TankStorage.getSettings(appCtx).cloudPushEnabled) return
+        val session = TankStorage.getAccountSession(appCtx) ?: return
+        if (progress.type != "movie" && progress.type != "series") return
+
+        Thread({
+            runCatching {
+                val entry = JSONObject()
+                    .put("content_id", progress.contentId)
+                    .put("content_type", progress.type)
+                    .put("video_id", progress.videoId)
+                    .put("season", progress.season)
+                    .put("episode", progress.episode)
+                    .put("position", progress.positionMs / 1000L)
+                    .put("duration", progress.durationMs / 1000L)
+                    .put("position_ms", progress.positionMs)
+                    .put("duration_ms", progress.durationMs)
+                    .put("name", progress.name)
+                    .put("poster", progress.poster ?: "")
+                val body = JSONObject()
+                    .put("p_profile_id", session.activeProfileIndex)
+                    .put("p_entries", JSONArray().put(entry))
+                var res = postRpc(session.accessToken, "sync_push_watch_progress", body)
+                if (res.first == 401) {
+                    val refreshed = refreshTokenIfNeeded(appCtx, session) ?: return@runCatching
+                    postRpc(refreshed.accessToken, "sync_push_watch_progress", body)
+                }
+            }
+        }, "nuvio-push-progress").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    fun pushLibraryItemAsync(context: Context, entry: LibraryEntry, added: Boolean) {
+        val appCtx = context.applicationContext
+        if (!TankStorage.getSettings(appCtx).cloudPushEnabled) return
+        val session = TankStorage.getAccountSession(appCtx) ?: return
+
+        Thread({
+            runCatching {
+                val itemObj = JSONObject()
+                    .put("content_id", entry.id)
+                    .put("content_type", entry.type)
+                    .put("name", entry.name)
+                    .put("poster", entry.poster ?: "")
+                    .put("release_info", entry.releaseInfo)
+                val rpc = if (added) "sync_add_library_item" else "sync_remove_library_item"
+                val body = JSONObject()
+                    .put("p_profile_id", session.activeProfileIndex)
+                    .put("p_content_id", entry.id)
+                    .put("p_content_type", entry.type)
+                    .put("p_item", itemObj)
+                val res = postRpc(session.accessToken, rpc, body)
+                if (res.first == 401) {
+                    val refreshed = refreshTokenIfNeeded(appCtx, session) ?: return@runCatching
+                    postRpc(refreshed.accessToken, rpc, body)
+                }
+            }
+        }, "nuvio-push-library").apply {
+            isDaemon = true
+            start()
+        }
     }
 
     private fun postRpc(accessToken: String, rpcName: String, bodyObj: JSONObject?): Pair<Int, String> {

@@ -23,6 +23,19 @@ data class AddonConfig(
         get() = manifestUrl.trim().removeSuffix("/").removeSuffix("/manifest.json")
 }
 
+data class XtreamConfig(
+    val serverUrl: String,
+    val username: String,
+    val password: String
+) {
+    val isValid: Boolean
+        get() = (serverUrl.trim().startsWith("http://", true) || serverUrl.trim().startsWith("https://", true)) &&
+            username.isNotBlank() && password.isNotBlank()
+
+    val normalizedBase: String
+        get() = serverUrl.trim().removeSuffix("/")
+}
+
 data class WatchProgress(
     val contentId: String,
     val type: String,
@@ -72,12 +85,19 @@ data class TankSettings(
     val subtitleSizeSp: Float = 20f,         // 14, 16, 18, 20, 22, 24, 28
     val subtitleYellow: Boolean = false,
     val subtitleEdgeStyle: Int = 0,          // 0 = Crisp Outline, 1 = Drop Shadow, 2 = Subtle Box
+    val subtitleBold: Boolean = true,
+    val subtitleBottomMarginLevel: Int = 1,  // 0 = Low, 1 = Standard, 2 = Raised
     val nightMode: Boolean = false,          // Real EQ bass cut + vocal clarity boost
     val aspectMode: Int = 0,                 // 0 = Fit, 1 = Zoom, 2 = Fill
     val appVolumePercent: Int = 100,         // 0..200 (0-100 ExoPlayer curve, 105-200 LoudnessEnhancer)
     val preferredAudioLang: String = "en",   // "en", "ja", "es", "fr", "hi", "de", "auto"
     val skipAudioDescription: Boolean = true,
-    val preferredSubLang: String = "en"      // "en", "off", "es", "fr", "ar", "auto"
+    val preferredSubLang: String = "en",     // "en", "off", "es", "fr", "ar", "auto"
+    val preferFfmpegAudio: Boolean = true,   // Best for Fire OS 5 monitor + Bluetooth stereo downmix
+    val enableSkipIntro: Boolean = true,
+    val autoSkipIntro: Boolean = false,
+    val enableSponsorBlock: Boolean = true,
+    val cloudPushEnabled: Boolean = false    // Opt-in write-back to Nuvio Cloud
 )
 
 object TankStorage {
@@ -87,6 +107,10 @@ object TankStorage {
     private const val KEY_HISTORY = "watch_history"
     private const val KEY_LIBRARY = "library_items"
     private const val KEY_M3U_URL = "iptv_m3u_url"
+    private const val KEY_XTREAM = "iptv_xtream_json"
+    private const val KEY_LIVE_FAVS = "iptv_favorite_keys"
+    private const val KEY_LIVE_RECENTS = "iptv_recent_keys"
+    private const val KEY_YT_HISTORY = "youtube_history_json"
     private const val KEY_ACCOUNT = "nuvio_account_json"
 
     const val DEFAULT_CINEMETA = "https://v3-cinemeta.strem.io/manifest.json"
@@ -204,6 +228,18 @@ object TankStorage {
         return config
     }
 
+    fun moveAddon(context: Context, manifestUrl: String, delta: Int): Boolean {
+        val list = getAddons(context).toMutableList()
+        val idx = list.indexOfFirst { it.manifestUrl == manifestUrl }
+        if (idx < 0) return false
+        val target = idx + delta
+        if (target !in list.indices) return false
+        val item = list.removeAt(idx)
+        list.add(target, item)
+        saveAddons(context, list)
+        return true
+    }
+
     fun refreshAddonManifests(context: Context) {
         val current = getAddons(context)
         val updated = current.map { existing ->
@@ -220,7 +256,7 @@ object TankStorage {
 
     fun fetchManifestSync(manifestUrl: String): AddonConfig? {
         return runCatching {
-            val req = Request.Builder().url(manifestUrl).header("User-Agent", "NuvioTank/0.4").build()
+            val req = Request.Builder().url(manifestUrl).header("User-Agent", "NuvioTank/0.5").build()
             NetworkClient.httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@runCatching null
                 val body = resp.body?.string() ?: return@runCatching null
@@ -275,19 +311,143 @@ object TankStorage {
                     description = desc,
                     hasStreams = hasStreams,
                     hasSubtitles = hasSubtitles,
-                    catalogs = cats.take(8)
+                    catalogs = cats.take(10)
                 )
             }
         }.getOrNull()
     }
 
-    // --- Live TV M3U URL ---
+    // --- Live TV M3U, Xtream Codes, Favorites & Recents ---
 
     fun getM3uUrl(context: Context): String =
         prefs(context).getString(KEY_M3U_URL, "") ?: ""
 
     fun setM3uUrl(context: Context, url: String) {
         prefs(context).edit().putString(KEY_M3U_URL, url.trim()).apply()
+    }
+
+    fun getXtreamConfig(context: Context): XtreamConfig? {
+        val raw = prefs(context).getString(KEY_XTREAM, null) ?: return null
+        return runCatching {
+            val o = JSONObject(raw)
+            XtreamConfig(
+                serverUrl = o.optString("server", ""),
+                username = o.optString("user", ""),
+                password = o.optString("pass", "")
+            ).takeIf { it.isValid }
+        }.getOrNull()
+    }
+
+    fun setXtreamConfig(context: Context, config: XtreamConfig?) {
+        if (config == null || !config.isValid) {
+            prefs(context).edit().remove(KEY_XTREAM).apply()
+            return
+        }
+        val obj = JSONObject()
+            .put("server", config.normalizedBase)
+            .put("user", config.username.trim())
+            .put("pass", config.password.trim())
+        prefs(context).edit().putString(KEY_XTREAM, obj.toString()).apply()
+    }
+
+    fun getFavoriteChannels(context: Context): Set<String> {
+        val raw = prefs(context).getString(KEY_LIVE_FAVS, null) ?: return emptySet()
+        val set = LinkedHashSet<String>()
+        runCatching {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                arr.optString(i).takeIf { it.isNotBlank() }?.let { set.add(it) }
+            }
+        }
+        return set
+    }
+
+    fun isFavoriteChannel(context: Context, channelKey: String): Boolean =
+        channelKey in getFavoriteChannels(context)
+
+    fun toggleFavoriteChannel(context: Context, channelKey: String): Boolean {
+        val set = getFavoriteChannels(context).toMutableSet()
+        val added = if (channelKey in set) {
+            set.remove(channelKey)
+            false
+        } else {
+            set.add(channelKey)
+            true
+        }
+        val arr = JSONArray()
+        set.forEach { arr.put(it) }
+        prefs(context).edit().putString(KEY_LIVE_FAVS, arr.toString()).apply()
+        return added
+    }
+
+    fun getRecentChannels(context: Context): List<String> {
+        val raw = prefs(context).getString(KEY_LIVE_RECENTS, null) ?: return emptyList()
+        val list = mutableListOf<String>()
+        runCatching {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                arr.optString(i).takeIf { it.isNotBlank() }?.let { list.add(it) }
+            }
+        }
+        return list
+    }
+
+    fun recordRecentChannel(context: Context, channelKey: String) {
+        if (channelKey.isBlank()) return
+        val updated = getRecentChannels(context).filterNot { it == channelKey }.toMutableList()
+        updated.add(0, channelKey)
+        val arr = JSONArray()
+        updated.take(20).forEach { arr.put(it) }
+        prefs(context).edit().putString(KEY_LIVE_RECENTS, arr.toString()).apply()
+    }
+
+    // --- Built-in YouTube Watch History ---
+
+    fun getYouTubeHistory(context: Context): List<YouTubeVideoItem> {
+        val raw = prefs(context).getString(KEY_YT_HISTORY, null) ?: return emptyList()
+        val list = mutableListOf<YouTubeVideoItem>()
+        runCatching {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                val vid = o.optString("id")
+                if (vid.isBlank()) continue
+                list.add(
+                    YouTubeVideoItem(
+                        videoId = vid,
+                        url = o.optString("url", "https://www.youtube.com/watch?v=$vid"),
+                        title = o.optString("title", "YouTube Video"),
+                        channelName = o.optString("channel", ""),
+                        thumbnailUrl = o.optString("thumb").takeIf { it.startsWith("http") },
+                        durationSec = o.optLong("dur", 0L),
+                        metaLine = o.optString("meta", ""),
+                        isLive = o.optBoolean("live", false)
+                    )
+                )
+            }
+        }
+        return list
+    }
+
+    fun recordYouTubeHistory(context: Context, item: YouTubeVideoItem) {
+        if (item.videoId.isBlank()) return
+        val updated = getYouTubeHistory(context).filterNot { it.videoId == item.videoId }.toMutableList()
+        updated.add(0, item)
+        val arr = JSONArray()
+        updated.take(30).forEach { v ->
+            arr.put(
+                JSONObject()
+                    .put("id", v.videoId)
+                    .put("url", v.url)
+                    .put("title", v.title)
+                    .put("channel", v.channelName)
+                    .put("thumb", v.thumbnailUrl ?: "")
+                    .put("dur", v.durationSec)
+                    .put("meta", v.metaLine)
+                    .put("live", v.isLive)
+            )
+        }
+        prefs(context).edit().putString(KEY_YT_HISTORY, arr.toString()).apply()
     }
 
     // --- Nuvio Account Session ---
@@ -397,16 +557,9 @@ object TankStorage {
         return map
     }
 
-    fun saveWatchProgress(context: Context, progress: WatchProgress) {
-        if (progress.contentId.isBlank() || progress.durationMs <= 0L) return
-
-        val existing = getContinueWatching(context)
-            .filterNot { it.contentId == progress.contentId }
-            .toMutableList()
-        existing.add(0, progress.copy(updatedAt = System.currentTimeMillis()))
-
+    private fun persistContinueWatchingList(context: Context, items: List<WatchProgress>) {
         val arr = JSONArray()
-        existing.take(24).forEach { w ->
+        items.take(24).forEach { w ->
             arr.put(
                 JSONObject()
                     .put("contentId", w.contentId)
@@ -423,6 +576,16 @@ object TankStorage {
             )
         }
         prefs(context).edit().putString(KEY_HISTORY, arr.toString()).apply()
+    }
+
+    fun saveWatchProgress(context: Context, progress: WatchProgress) {
+        if (progress.contentId.isBlank() || progress.durationMs <= 0L) return
+
+        val existing = getContinueWatching(context)
+            .filterNot { it.contentId == progress.contentId }
+            .toMutableList()
+        existing.add(0, progress.copy(updatedAt = System.currentTimeMillis()))
+        persistContinueWatchingList(context, existing)
 
         if (progress.type == "series") {
             val key = "ep_progress_${progress.contentId}"
@@ -437,6 +600,38 @@ object TankStorage {
             )
             prefs(context).edit().putString(key, obj.toString()).apply()
         }
+    }
+
+    fun removeContinueWatching(context: Context, contentId: String) {
+        val remaining = getContinueWatching(context).filterNot { it.contentId == contentId }
+        persistContinueWatchingList(context, remaining)
+    }
+
+    fun markContentWatched(
+        context: Context,
+        contentId: String,
+        type: String,
+        name: String,
+        poster: String?,
+        videoId: String = contentId,
+        season: Int = 0,
+        episode: Int = 0,
+        episodeTitle: String = ""
+    ) {
+        val completed = WatchProgress(
+            contentId = contentId,
+            type = type,
+            name = name,
+            poster = poster,
+            videoId = videoId,
+            season = season,
+            episode = episode,
+            episodeTitle = episodeTitle,
+            positionMs = 1_000_000L,
+            durationMs = 1_000_000L
+        )
+        saveWatchProgress(context, completed)
+        NuvioCloudSync.pushWatchProgressAsync(context, completed)
     }
 
     // --- Library / Watchlist ---
@@ -485,7 +680,9 @@ object TankStorage {
         val removed = current.removeAll { it.id == entry.id }
         if (!removed) current.add(0, entry)
         saveLibrary(context, current)
-        return !removed
+        val added = !removed
+        NuvioCloudSync.pushLibraryItemAsync(context, entry, added)
+        return added
     }
 
     // --- Settings ---
@@ -499,12 +696,19 @@ object TankStorage {
             subtitleSizeSp = p.getFloat("set_sub_size", 20f),
             subtitleYellow = p.getBoolean("set_sub_yellow", false),
             subtitleEdgeStyle = p.getInt("set_sub_edge", 0),
+            subtitleBold = p.getBoolean("set_sub_bold", true),
+            subtitleBottomMarginLevel = p.getInt("set_sub_margin", 1).coerceIn(0, 2),
             nightMode = p.getBoolean("set_night_mode", false),
             aspectMode = p.getInt("set_aspect_mode", 0),
             appVolumePercent = p.getInt("set_app_vol", 100).coerceIn(0, 200),
             preferredAudioLang = p.getString("set_audio_lang", "en") ?: "en",
             skipAudioDescription = p.getBoolean("set_skip_ad", true),
-            preferredSubLang = p.getString("set_sub_lang", "en") ?: "en"
+            preferredSubLang = p.getString("set_sub_lang", "en") ?: "en",
+            preferFfmpegAudio = p.getBoolean("set_prefer_ffmpeg", true),
+            enableSkipIntro = p.getBoolean("set_skip_intro", true),
+            autoSkipIntro = p.getBoolean("set_auto_skip_intro", false),
+            enableSponsorBlock = p.getBoolean("set_sponsorblock", true),
+            cloudPushEnabled = p.getBoolean("set_cloud_push", false)
         )
     }
 
@@ -517,13 +721,118 @@ object TankStorage {
             .putFloat("set_sub_size", next.subtitleSizeSp)
             .putBoolean("set_sub_yellow", next.subtitleYellow)
             .putInt("set_sub_edge", next.subtitleEdgeStyle)
+            .putBoolean("set_sub_bold", next.subtitleBold)
+            .putInt("set_sub_margin", next.subtitleBottomMarginLevel.coerceIn(0, 2))
             .putBoolean("set_night_mode", next.nightMode)
             .putInt("set_aspect_mode", next.aspectMode)
             .putInt("set_app_vol", next.appVolumePercent.coerceIn(0, 200))
             .putString("set_audio_lang", next.preferredAudioLang)
             .putBoolean("set_skip_ad", next.skipAudioDescription)
             .putString("set_sub_lang", next.preferredSubLang)
+            .putBoolean("set_prefer_ffmpeg", next.preferFfmpegAudio)
+            .putBoolean("set_skip_intro", next.enableSkipIntro)
+            .putBoolean("set_auto_skip_intro", next.autoSkipIntro)
+            .putBoolean("set_sponsorblock", next.enableSponsorBlock)
+            .putBoolean("set_cloud_push", next.cloudPushEnabled)
             .apply()
         return next
+    }
+
+    // --- 1-Click JSON Backup & Restore (Excludes Auth Tokens) ---
+
+    fun exportBackupJson(context: Context): String {
+        val p = prefs(context)
+        val s = getSettings(context)
+        val root = JSONObject()
+            .put("version", 5)
+            .put("m3uUrl", getM3uUrl(context))
+            .put("addons", JSONArray(p.getString(KEY_ADDONS, "[]") ?: "[]"))
+            .put("library", JSONArray(p.getString(KEY_LIBRARY, "[]") ?: "[]"))
+            .put("liveFavorites", JSONArray(p.getString(KEY_LIVE_FAVS, "[]") ?: "[]"))
+
+        getXtreamConfig(context)?.let { x ->
+            root.put(
+                "xtream",
+                JSONObject()
+                    .put("server", x.normalizedBase)
+                    .put("user", x.username)
+                    .put("pass", x.password)
+            )
+        }
+
+        root.put(
+            "settings",
+            JSONObject()
+                .put("useExternalPlayer", s.useExternalPlayer)
+                .put("hardwareAwareSort", s.hardwareAwareSort)
+                .put("autoFailover", s.autoFailover)
+                .put("subtitleSizeSp", s.subtitleSizeSp.toDouble())
+                .put("subtitleYellow", s.subtitleYellow)
+                .put("subtitleEdgeStyle", s.subtitleEdgeStyle)
+                .put("subtitleBold", s.subtitleBold)
+                .put("subtitleBottomMarginLevel", s.subtitleBottomMarginLevel)
+                .put("nightMode", s.nightMode)
+                .put("aspectMode", s.aspectMode)
+                .put("appVolumePercent", s.appVolumePercent)
+                .put("preferredAudioLang", s.preferredAudioLang)
+                .put("skipAudioDescription", s.skipAudioDescription)
+                .put("preferredSubLang", s.preferredSubLang)
+                .put("preferFfmpegAudio", s.preferFfmpegAudio)
+                .put("enableSkipIntro", s.enableSkipIntro)
+                .put("autoSkipIntro", s.autoSkipIntro)
+                .put("enableSponsorBlock", s.enableSponsorBlock)
+                .put("cloudPushEnabled", s.cloudPushEnabled)
+        )
+        return root.toString(2)
+    }
+
+    fun importBackupJson(context: Context, rawJson: String): Pair<Boolean, String> {
+        return runCatching {
+            val root = JSONObject(rawJson.trim())
+            val p = prefs(context).edit()
+
+            if (root.has("m3uUrl")) p.putString(KEY_M3U_URL, root.optString("m3uUrl", ""))
+            root.optJSONArray("addons")?.let { if (it.length() > 0) p.putString(KEY_ADDONS, it.toString()) }
+            root.optJSONArray("library")?.let { p.putString(KEY_LIBRARY, it.toString()) }
+            root.optJSONArray("liveFavorites")?.let { p.putString(KEY_LIVE_FAVS, it.toString()) }
+            p.apply()
+
+            root.optJSONObject("xtream")?.let { x ->
+                setXtreamConfig(
+                    context,
+                    XtreamConfig(x.optString("server"), x.optString("user"), x.optString("pass"))
+                )
+            }
+
+            root.optJSONObject("settings")?.let { s ->
+                updateSettings(context) { cur ->
+                    cur.copy(
+                        useExternalPlayer = s.optBoolean("useExternalPlayer", cur.useExternalPlayer),
+                        hardwareAwareSort = s.optBoolean("hardwareAwareSort", cur.hardwareAwareSort),
+                        autoFailover = s.optBoolean("autoFailover", cur.autoFailover),
+                        subtitleSizeSp = s.optDouble("subtitleSizeSp", cur.subtitleSizeSp.toDouble()).toFloat(),
+                        subtitleYellow = s.optBoolean("subtitleYellow", cur.subtitleYellow),
+                        subtitleEdgeStyle = s.optInt("subtitleEdgeStyle", cur.subtitleEdgeStyle),
+                        subtitleBold = s.optBoolean("subtitleBold", cur.subtitleBold),
+                        subtitleBottomMarginLevel = s.optInt("subtitleBottomMarginLevel", cur.subtitleBottomMarginLevel),
+                        nightMode = s.optBoolean("nightMode", cur.nightMode),
+                        aspectMode = s.optInt("aspectMode", cur.aspectMode),
+                        appVolumePercent = s.optInt("appVolumePercent", cur.appVolumePercent),
+                        preferredAudioLang = s.optString("preferredAudioLang", cur.preferredAudioLang),
+                        skipAudioDescription = s.optBoolean("skipAudioDescription", cur.skipAudioDescription),
+                        preferredSubLang = s.optString("preferredSubLang", cur.preferredSubLang),
+                        preferFfmpegAudio = s.optBoolean("preferFfmpegAudio", cur.preferFfmpegAudio),
+                        enableSkipIntro = s.optBoolean("enableSkipIntro", cur.enableSkipIntro),
+                        autoSkipIntro = s.optBoolean("autoSkipIntro", cur.autoSkipIntro),
+                        enableSponsorBlock = s.optBoolean("enableSponsorBlock", cur.enableSponsorBlock),
+                        cloudPushEnabled = s.optBoolean("cloudPushEnabled", cur.cloudPushEnabled)
+                    )
+                }
+            }
+            LiveTvEngine.clearCache()
+            true to "Backup restored successfully"
+        }.getOrElse { e ->
+            false to "Invalid backup JSON: ${e.message}"
+        }
     }
 }

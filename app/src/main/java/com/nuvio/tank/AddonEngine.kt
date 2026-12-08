@@ -22,7 +22,9 @@ data class MetaItem(
     val imdbRating: String = "",
     val runtime: String = "",
     val genres: List<String> = emptyList(),
-    val trailerYtId: String? = null
+    val trailerYtId: String? = null,
+    val cast: List<String> = emptyList(),
+    val director: String = ""
 )
 
 data class EpisodeItem(
@@ -49,6 +51,7 @@ data class StreamItem(
     val codec: String = "",
     val audio: String = "",
     val sizeText: String = "",
+    val sizeBytes: Long = 0L,
     val tankFriendly: Boolean = true,
     val compatNote: String = "",
     val compatScore: Int = 50,
@@ -69,7 +72,7 @@ object AddonEngine {
 
     private suspend fun getJson(url: String): JSONObject? = withContext(Dispatchers.IO) {
         runCatching {
-            val req = Request.Builder().url(url).header("User-Agent", "NuvioTank/0.4").build()
+            val req = Request.Builder().url(url).header("User-Agent", "NuvioTank/0.5").build()
             NetworkClient.httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@runCatching null
                 resp.body?.string()?.let { JSONObject(it) }
@@ -90,7 +93,9 @@ object AddonEngine {
             val genres = mutableListOf<String>()
             val gArr = m.optJSONArray("genres")
             if (gArr != null) {
-                for (g in 0 until gArr.length()) genres.add(gArr.optString(g))
+                for (g in 0 until gArr.length()) {
+                    gArr.optString(g).takeIf { it.isNotBlank() }?.let { genres.add(it) }
+                }
             }
             result.add(
                 MetaItem(
@@ -115,16 +120,25 @@ object AddonEngine {
         catalogId: String = "top",
         baseUrl: String = TankStorage.DEFAULT_CINEMETA.removeSuffix("/manifest.json"),
         genre: String? = null,
-        searchQuery: String? = null
+        searchQuery: String? = null,
+        skip: Int = 0
     ): List<MetaItem> {
-        val url = when {
-            !searchQuery.isNullOrBlank() ->
-                "$baseUrl/catalog/$type/$catalogId/search=${enc(searchQuery)}.json"
-            !genre.isNullOrBlank() && genre != "Popular" ->
-                "$baseUrl/catalog/$type/$catalogId/genre=${enc(genre)}.json"
-            else ->
-                "$baseUrl/catalog/$type/$catalogId.json"
+        val extras = mutableListOf<String>()
+        if (!searchQuery.isNullOrBlank()) {
+            extras.add("search=${enc(searchQuery)}")
+        } else if (!genre.isNullOrBlank() && genre != "Popular") {
+            extras.add("genre=${enc(genre)}")
         }
+        if (skip > 0) {
+            extras.add("skip=$skip")
+        }
+
+        val url = if (extras.isEmpty()) {
+            "$baseUrl/catalog/$type/$catalogId.json"
+        } else {
+            "$baseUrl/catalog/$type/$catalogId/${extras.joinToString("&")}.json"
+        }
+
         val json = getJson(url) ?: return emptyList()
         return parseMetaArray(json.optJSONArray("metas"), type)
     }
@@ -137,10 +151,29 @@ object AddonEngine {
         val genres = mutableListOf<String>()
         val gArr = m.optJSONArray("genres")
         if (gArr != null) {
-            for (g in 0 until gArr.length()) genres.add(gArr.optString(g))
+            for (g in 0 until gArr.length()) {
+                gArr.optString(g).takeIf { it.isNotBlank() }?.let { genres.add(it) }
+            }
         }
 
-        // Extract YouTube trailer ID from Cinemeta trailers or trailerStreams
+        val cast = mutableListOf<String>()
+        val castArr = m.optJSONArray("cast")
+        if (castArr != null) {
+            for (i in 0 until castArr.length().coerceAtMost(6)) {
+                castArr.optString(i).takeIf { it.isNotBlank() }?.let { cast.add(it) }
+            }
+        }
+
+        val directorList = mutableListOf<String>()
+        val dirArr = m.optJSONArray("director")
+        if (dirArr != null) {
+            for (i in 0 until dirArr.length().coerceAtMost(3)) {
+                dirArr.optString(i).takeIf { it.isNotBlank() }?.let { directorList.add(it) }
+            }
+        } else {
+            m.optString("director").takeIf { it.isNotBlank() }?.let { directorList.add(it) }
+        }
+
         var trailerYtId: String? = null
         val trailers = m.optJSONArray("trailers")
         if (trailers != null && trailers.length() > 0) {
@@ -171,7 +204,9 @@ object AddonEngine {
             imdbRating = m.optString("imdbRating", ""),
             runtime = m.optString("runtime", ""),
             genres = genres,
-            trailerYtId = trailerYtId
+            trailerYtId = trailerYtId,
+            cast = cast,
+            director = directorList.joinToString(", ")
         )
 
         val episodes = mutableListOf<EpisodeItem>()
@@ -216,11 +251,13 @@ object AddonEngine {
                             val directUrl = s.optString("url").takeIf { it.startsWith("http") }
                             val extUrl = s.optString("externalUrl").takeIf { it.startsWith("http") }
                             val ytId = s.optString("ytId").takeIf { it.isNotBlank() }
-                            val label = listOf(
+
+                            // Keep newlines intact for accurate subtitle-line stripping inside analyzeStream
+                            val rawLabel = listOf(
                                 s.optString("name"),
                                 s.optString("title"),
                                 s.optString("description")
-                            ).filter { it.isNotBlank() }.joinToString(" • ").ifBlank { "Stream ${i + 1}" }
+                            ).filter { it.isNotBlank() }.joinToString("\n").ifBlank { "Stream ${i + 1}" }
 
                             val headers = mutableMapOf<String, String>()
                             val reqHeaders = s.optJSONObject("behaviorHints")
@@ -233,7 +270,7 @@ object AddonEngine {
                             add(
                                 analyzeStream(
                                     addonName = addon.name,
-                                    rawTitle = label,
+                                    rawTitle = rawLabel,
                                     url = directUrl,
                                     externalUrl = extUrl,
                                     ytId = ytId,
@@ -251,9 +288,39 @@ object AddonEngine {
         }
 
     /**
-     * Hardware-aware + language-aware + AD-aware stream scorer tuned for
-     * Fire TV Stick 2nd Gen (LY73PR / MT8127D) with FFmpeg software audio enabled.
+     * Strips subtitle-only segments/lines (e.g. "💬 🇪🇸 🇫🇷 🇵🇱" or "Subs: PL, ES") so
+     * embedded subtitle language lists never trigger false foreign-audio penalties.
      */
+    private fun stripSubtitleMetadata(rawLabel: String): String {
+        val cleanedLines = rawLabel.lines().mapNotNull { line ->
+            val trimmed = line.trim()
+            if (trimmed.isEmpty()) return@mapNotNull null
+            if (trimmed.startsWith("💬") ||
+                Regex("^(?:subtitles?|subs?|cc)\\s*[:\\-]", RegexOption.IGNORE_CASE).containsMatchIn(trimmed)
+            ) {
+                return@mapNotNull null
+            }
+            trimmed
+                .replace(Regex("💬[^•|\\n]*"), " ")
+                .replace(Regex("(?:subtitles?|subs?)\\s*[:=][^•|\\n]*", RegexOption.IGNORE_CASE), " ")
+        }
+        return cleanedLines.joinToString(" • ")
+    }
+
+    private fun parseSizeBytes(text: String): Pair<String, Long> {
+        val m = Regex("(\\d+(?:\\.\\d+)?)\\s*(gb|gib|mb|mib)", RegexOption.IGNORE_CASE).find(text)
+            ?: return "" to 0L
+        val value = m.groupValues[1].toDoubleOrNull() ?: return "" to 0L
+        val unit = m.groupValues[2].uppercase()
+        val bytes = when {
+            unit.startsWith("G") -> (value * 1024.0 * 1024.0 * 1024.0).toLong()
+            unit.startsWith("M") -> (value * 1024.0 * 1024.0).toLong()
+            else -> 0L
+        }
+        val cleanUnit = if (unit.startsWith("G")) "GB" else "MB"
+        return "${m.groupValues[1]} $cleanUnit" to bytes
+    }
+
     private fun analyzeStream(
         addonName: String,
         rawTitle: String,
@@ -264,8 +331,8 @@ object AddonEngine {
         preferredLang: String,
         skipAd: Boolean
     ): StreamItem {
-        val text = rawTitle.replace("\n", " • ")
-        val lower = text.lowercase()
+        val displayText = rawTitle.lines().map { it.trim() }.filter { it.isNotEmpty() }.joinToString(" • ")
+        val lower = displayText.lowercase()
 
         val resolution = when {
             Regex("\\b(2160p|4k|uhd)\\b").containsMatchIn(lower) -> "4K"
@@ -300,8 +367,7 @@ object AddonEngine {
             else -> ""
         }
 
-        val sizeMatch = Regex("(\\d+(?:\\.\\d+)?\\s*(?:gb|mb))", RegexOption.IGNORE_CASE).find(text)
-        val sizeText = sizeMatch?.value?.uppercase() ?: ""
+        val (sizeText, sizeBytes) = parseSizeBytes(displayText)
 
         var score = 50
         var friendly = true
@@ -343,30 +409,37 @@ object AddonEngine {
             }
         }
 
-        // With FFmpeg audio decoder bundled, DD+/AC3/AAC/DTS/TrueHD/Opus are all cleanly playable
         when (audio) {
             "DD+", "AC3", "AAC" -> score += 6
             "DTS", "FLAC/Opus", "TrueHD" -> score += 4
         }
 
-        // Language & Audio Description analysis
-        val isMulti = Regex("\\b(multi|dual[-\\s]?audio|dual)\\b").containsMatchIn(lower)
-        val hasEng = text.contains("🇬🇧") || text.contains("🇺🇸") ||
-            Regex("\\b(eng|english)\\b").containsMatchIn(lower)
-        val hasJpn = text.contains("🇯🇵") || Regex("\\b(jpn|jap|japanese)\\b").containsMatchIn(lower)
+        // Language & Audio Description analysis on subtitle-stripped text
+        val audioScope = stripSubtitleMetadata(rawTitle)
+        val audioLower = audioScope.lowercase()
+
+        val isMulti = Regex("\\b(multi|dual[-\\s]?audio|dual)\\b").containsMatchIn(audioLower)
+        val hasEng = audioScope.contains("🇬🇧") || audioScope.contains("🇺🇸") ||
+            Regex("\\b(eng|english)\\b").containsMatchIn(audioLower)
+        val hasJpn = audioScope.contains("🇯🇵") || Regex("\\b(jpn|jap|japanese)\\b").containsMatchIn(audioLower)
+
         val foreignTags = buildList {
-            if (text.contains("🇵🇱") || Regex("\\b(pl|pol|polish|lektor|dubbing\\s*pl|napisy)\\b").containsMatchIn(lower)) add("PL")
-            if (text.contains("🇷🇺") || Regex("\\b(rus|russian|mvo|dvo|avo|dub\\s*ru)\\b").containsMatchIn(lower)) add("RUS")
-            if (text.contains("🇮🇹") || Regex("\\b(ita|italian|italiano)\\b").containsMatchIn(lower)) add("ITA")
-            if (text.contains("🇫🇷") || Regex("\\b(truefrench|vff|vfq|french|vostfr)\\b").containsMatchIn(lower)) add("FR")
-            if (text.contains("🇪🇸") || text.contains("🇲🇽") || Regex("\\b(castellano|latino|spanish|espanol|español)\\b").containsMatchIn(lower)) add("ES")
-            if (text.contains("🇩🇪") || Regex("\\b(german|deutsch|dl\\s*ger)\\b").containsMatchIn(lower)) add("DE")
-            if (text.contains("🇮🇳") || Regex("\\b(hindi|tamil|telugu)\\b").containsMatchIn(lower)) add("HI")
-            if (text.contains("🇧🇷") || text.contains("🇵🇹") || Regex("\\b(dublado|portuguese)\\b").containsMatchIn(lower)) add("PT")
+            if (audioScope.contains("🇵🇱") ||
+                Regex("\\b(pol|polish|polski|lektor|dubbing\\s*pl|pl\\s*dub|dub\\s*pl|pl\\s*lektor)\\b")
+                    .containsMatchIn(audioLower) ||
+                Regex("[\\[(\\.\\-_ ]pl[\\])\\.\\-_ ]", RegexOption.IGNORE_CASE).containsMatchIn(audioScope)
+            ) add("PL")
+            if (audioScope.contains("🇷🇺") || Regex("\\b(rus|russian|mvo|dvo|avo|dub\\s*ru)\\b").containsMatchIn(audioLower)) add("RUS")
+            if (audioScope.contains("🇮🇹") || Regex("\\b(ita|italian|italiano)\\b").containsMatchIn(audioLower)) add("ITA")
+            if (audioScope.contains("🇫🇷") || Regex("\\b(truefrench|vff|vfq|french|vostfr)\\b").containsMatchIn(audioLower)) add("FR")
+            if (audioScope.contains("🇪🇸") || audioScope.contains("🇲🇽") || Regex("\\b(castellano|latino|spanish|espanol|español)\\b").containsMatchIn(audioLower)) add("ES")
+            if (audioScope.contains("🇩🇪") || Regex("\\b(german|deutsch|dl\\s*ger)\\b").containsMatchIn(audioLower)) add("DE")
+            if (audioScope.contains("🇮🇳") || Regex("\\b(hindi|tamil|telugu)\\b").containsMatchIn(audioLower)) add("HI")
+            if (audioScope.contains("🇧🇷") || audioScope.contains("🇵🇹") || Regex("\\b(dublado|portuguese)\\b").containsMatchIn(audioLower)) add("PT")
         }
 
         val isExplicitAd = Regex("\\b(audio\\s*desc\\w*|descriptive\\s*audio|dvs|visual(?:ly)?\\s*impaired|\\[ad\\])\\b")
-            .containsMatchIn(lower)
+            .containsMatchIn(audioLower)
 
         var langBadge = ""
         if (skipAd && isExplicitAd) {
@@ -414,7 +487,7 @@ object AddonEngine {
 
         return StreamItem(
             addonName = addonName,
-            title = text,
+            title = displayText,
             url = url,
             externalUrl = externalUrl,
             headers = headers,
@@ -422,6 +495,7 @@ object AddonEngine {
             codec = codec,
             audio = audio,
             sizeText = sizeText,
+            sizeBytes = sizeBytes,
             tankFriendly = friendly,
             compatNote = warnings.joinToString(" • "),
             compatScore = score,
@@ -481,6 +555,7 @@ object AddonEngine {
                     .put("codec", s.codec)
                     .put("audio", s.audio)
                     .put("size", s.sizeText)
+                    .put("sizeBytes", s.sizeBytes)
                     .put("friendly", s.tankFriendly)
                     .put("note", s.compatNote)
                     .put("audioUrl", s.audioUrl ?: "")
@@ -513,6 +588,7 @@ object AddonEngine {
                         codec = o.optString("codec", ""),
                         audio = o.optString("audio", ""),
                         sizeText = o.optString("size", ""),
+                        sizeBytes = o.optLong("sizeBytes", 0L),
                         tankFriendly = o.optBoolean("friendly", true),
                         compatNote = o.optString("note", ""),
                         audioUrl = o.optString("audioUrl").takeIf { it.startsWith("http") },

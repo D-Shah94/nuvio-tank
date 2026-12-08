@@ -8,6 +8,8 @@ import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -16,6 +18,7 @@ import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
@@ -24,15 +27,16 @@ import java.net.NetworkInterface
 import java.util.Locale
 
 object ThemeColors {
-    val BG_ROOT = Color.parseColor("#0B0C12")
-    val BG_RAIL = Color.parseColor("#11131C")
-    val BG_SURFACE = Color.parseColor("#171A26")
-    val BG_SURFACE_FOCUS = Color.parseColor("#23283B")
+    val BG_ROOT = Color.parseColor("#0A0B11")
+    val BG_RAIL = Color.parseColor("#10121C")
+    val BG_SURFACE = Color.parseColor("#171A27")
+    val BG_SURFACE_FOCUS = Color.parseColor("#242B42")
     val ACCENT = Color.parseColor("#00E5FF")
     val ACCENT_DIM = Color.parseColor("#123A44")
     val TEXT_PRIMARY = Color.parseColor("#F4F6FA")
     val TEXT_SECONDARY = Color.parseColor("#9DA5B8")
-    val BORDER_NORMAL = Color.parseColor("#25293A")
+    val TEXT_MUTED = Color.parseColor("#6B748B")
+    val BORDER_NORMAL = Color.parseColor("#262B3E")
     val BADGE_GOOD = Color.parseColor("#164E35")
     val BADGE_GOOD_TEXT = Color.parseColor("#6EE7B7")
     val BADGE_WARN = Color.parseColor("#543812")
@@ -43,6 +47,26 @@ object ThemeColors {
 }
 
 object UiHelpers {
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var activeToast: Toast? = null
+
+    fun showQuickToast(context: Context, message: String, long: Boolean = false) {
+        val appCtx = context.applicationContext
+        val showBlock = {
+            activeToast?.cancel()
+            activeToast = Toast.makeText(
+                appCtx,
+                message,
+                if (long) Toast.LENGTH_LONG else Toast.LENGTH_SHORT
+            ).also { it.show() }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            showBlock()
+        } else {
+            mainHandler.post(showBlock)
+        }
+    }
+
     fun dp(context: Context, value: Int): Int =
         (value * context.resources.displayMetrics.density).toInt()
 
@@ -91,7 +115,7 @@ object UiHelpers {
             setStroke(dp(context, 2), ThemeColors.ACCENT)
         }
         val normal = GradientDrawable().apply {
-            setColor(if (active) Color.parseColor("#1A2233") else Color.TRANSPARENT)
+            setColor(if (active) Color.parseColor("#1A2336") else Color.TRANSPARENT)
             cornerRadius = r
             if (active) setStroke(dp(context, 1), Color.parseColor("#2A4B5C"))
         }
@@ -152,7 +176,7 @@ object UiHelpers {
         val scroll = ScrollView(context).apply {
             isVerticalScrollBarEnabled = true
             layoutParams = LinearLayout.LayoutParams(
-                dp(context, 380),
+                dp(context, 390),
                 ViewGroup.LayoutParams.WRAP_CONTENT
             )
         }
@@ -198,7 +222,7 @@ object UiHelpers {
             val maxH = (context.resources.displayMetrics.heightPixels * 0.80).toInt()
             setLayout(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             if (options.size > 7) {
-                scroll.layoutParams = LinearLayout.LayoutParams(dp(context, 380), maxH - dp(context, 90))
+                scroll.layoutParams = LinearLayout.LayoutParams(dp(context, 390), maxH - dp(context, 90))
             }
         }
         dialog.setOnDismissListener {

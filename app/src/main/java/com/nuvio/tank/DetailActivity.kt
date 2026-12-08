@@ -11,10 +11,10 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
-import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
@@ -25,6 +25,14 @@ import kotlinx.coroutines.launch
 
 class DetailActivity : AppCompatActivity() {
 
+    private enum class StreamFilter(val label: String) {
+        TANK_BEST("Tank Best"),
+        RES_1080("1080p"),
+        RES_720("720p"),
+        COMPACT("Compact Size"),
+        ALL("All")
+    }
+
     private val scope = MainScope()
     private lateinit var type: String
     private lateinit var contentId: String
@@ -32,35 +40,50 @@ class DetailActivity : AppCompatActivity() {
     private var contentPoster: String? = null
     private var contentRelease: String = ""
     private var trailerYtId: String? = null
+    private var contentGenres: List<String> = emptyList()
 
     private lateinit var titleTv: TextView
     private lateinit var metaBadgesRow: LinearLayout
+    private lateinit var creditsTv: TextView
     private lateinit var descTv: TextView
     private lateinit var posterIv: ImageView
     private lateinit var quickPlayBtn: Button
     private lateinit var trailerBtn: Button
     private lateinit var libraryBtn: Button
     private lateinit var seasonBtn: Button
+    private lateinit var epPreviewTv: TextView
     private lateinit var episodeRecycler: RecyclerView
     private lateinit var streamStatusTv: TextView
     private lateinit var streamRecycler: RecyclerView
 
+    private val filterButtons = mutableMapOf<StreamFilter, Button>()
+    private var activeFilter = StreamFilter.TANK_BEST
+
     private var allEpisodes: List<EpisodeItem> = emptyList()
     private var seasons: List<Int> = emptyList()
     private var seasonIdx = 0
-    private var currentStreams: List<StreamItem> = emptyList()
+    private var allStreams: List<StreamItem> = emptyList()
+    private var visibleStreams: List<StreamItem> = emptyList()
+    private var isFetchingStreams = false
+    private var pendingAutoPlay = false
+
     private var selectedVideoId: String = ""
     private var selectedEpisode: EpisodeItem? = null
     private var epProgressMap: Map<String, WatchProgress> = emptyMap()
 
-    private val episodeAdapter = EpisodeAdapter { ep ->
-        selectedEpisode = ep
-        selectedVideoId = ep.id
-        loadStreams(ep.id, "S${ep.season}E${ep.episode} •${ep.title}")
-    }
+    private val episodeAdapter = EpisodeAdapter(
+        onFocus = { ep -> updateEpisodePreview(ep) },
+        onClick = { ep ->
+            pendingAutoPlay = false
+            selectedEpisode = ep
+            selectedVideoId = ep.id
+            updateQuickPlayLabel()
+            loadStreams(ep.id, "S${ep.season}E${ep.episode} • ${ep.title}")
+        }
+    )
 
-    private val streamAdapter = StreamAdapter { index ->
-        launchStream(index)
+    private val streamAdapter = StreamAdapter { visibleIdx ->
+        launchStream(visibleStreams, visibleIdx)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -78,7 +101,7 @@ class DetailActivity : AppCompatActivity() {
             setPadding(p, UiHelpers.dp(context, 16), p, UiHelpers.dp(context, 16))
         }
 
-        // Left Column: Poster, Metadata, Actions, Episodes
+        // Left Column: Poster, Metadata, Credits, Actions, Seasons & Episodes
         val leftCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.46f)
@@ -118,37 +141,48 @@ class DetailActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
                 topMargin = UiHelpers.dp(context, 5)
-                bottomMargin = UiHelpers.dp(context, 6)
+                bottomMargin = UiHelpers.dp(context, 5)
             }
+        }
+
+        creditsTv = TextView(this).apply {
+            setTextColor(ThemeColors.TEXT_MUTED)
+            textSize = 10.5f
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            visibility = View.GONE
+            setPadding(0, 0, 0, UiHelpers.dp(context, 4))
         }
 
         descTv = TextView(this).apply {
             text = "Loading details..."
             setTextColor(ThemeColors.TEXT_SECONDARY)
             textSize = 11.5f
-            maxLines = 5
+            maxLines = 4
             ellipsize = TextUtils.TruncateAt.END
         }
 
         metaCol.addView(titleTv)
         metaCol.addView(metaBadgesRow)
+        metaCol.addView(creditsTv)
         metaCol.addView(descTv)
 
         headerRow.addView(posterIv)
         headerRow.addView(metaCol)
         leftCol.addView(headerRow)
 
-        // Action Buttons Row
-        val actionRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
+        // Action Buttons Row (horizontally scrollable so buttons never clip)
+        val actionScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
-                topMargin = UiHelpers.dp(context, 12)
-                bottomMargin = UiHelpers.dp(context, 10)
+                topMargin = UiHelpers.dp(context, 11)
+                bottomMargin = UiHelpers.dp(context, 9)
             }
         }
+        val actionRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
 
         quickPlayBtn = Button(this).apply {
             text = "Play Best"
@@ -164,8 +198,16 @@ class DetailActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { rightMargin = UiHelpers.dp(context, 8) }
             setOnClickListener {
-                if (currentStreams.isNotEmpty()) launchStream(0)
-                else Toast.makeText(this@DetailActivity, "Select an episode or wait for streams", Toast.LENGTH_SHORT).show()
+                when {
+                    visibleStreams.isNotEmpty() -> launchStream(visibleStreams, 0)
+                    allStreams.isNotEmpty() -> launchStream(allStreams, 0)
+                    isFetchingStreams -> {
+                        pendingAutoPlay = true
+                        text = "Starting when ready..."
+                        UiHelpers.showQuickToast(this@DetailActivity, "Queued — starting best stream as soon as it loads (Back to cancel)")
+                    }
+                    else -> UiHelpers.showQuickToast(this@DetailActivity, "Select an episode or wait for streams")
+                }
             }
         }
 
@@ -195,26 +237,43 @@ class DetailActivity : AppCompatActivity() {
             val h = UiHelpers.dp(context, 11)
             val v = UiHelpers.dp(context, 8)
             setPadding(h, v, h, v)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { rightMargin = UiHelpers.dp(context, 8) }
             setOnClickListener {
                 val added = TankStorage.toggleLibrary(
                     this@DetailActivity,
                     LibraryEntry(contentId, type, contentName, contentPoster, contentRelease)
                 )
                 text = if (added) "✓ Library" else "+ Library"
-                Toast.makeText(
+                UiHelpers.showQuickToast(
                     this@DetailActivity,
-                    if (added) "Added to Library" else "Removed from Library",
-                    Toast.LENGTH_SHORT
-                ).show()
+                    if (added) "Added to Library" else "Removed from Library"
+                )
             }
+        }
+
+        val moreBtn = Button(this).apply {
+            text = "More ▾"
+            isAllCaps = false
+            setTextColor(ThemeColors.TEXT_PRIMARY)
+            textSize = 12f
+            background = UiHelpers.focusableBg(context)
+            val h = UiHelpers.dp(context, 11)
+            val v = UiHelpers.dp(context, 8)
+            setPadding(h, v, h, v)
+            setOnClickListener { showMoreActions(this) }
         }
 
         actionRow.addView(quickPlayBtn)
         actionRow.addView(trailerBtn)
         actionRow.addView(libraryBtn)
-        leftCol.addView(actionRow)
+        actionRow.addView(moreBtn)
+        actionScroll.addView(actionRow)
+        leftCol.addView(actionScroll)
 
-        // Direct Season Picker (for Series)
+        // Direct Season Picker + Episode Preview (for Series)
         seasonBtn = Button(this).apply {
             text = "Season 1"
             isAllCaps = false
@@ -228,7 +287,7 @@ class DetailActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = UiHelpers.dp(context, 8) }
+            ).apply { bottomMargin = UiHelpers.dp(context, 6) }
             setOnClickListener {
                 if (seasons.isNotEmpty()) {
                     val labels = seasons.map { s ->
@@ -250,6 +309,16 @@ class DetailActivity : AppCompatActivity() {
         }
         leftCol.addView(seasonBtn)
 
+        epPreviewTv = TextView(this).apply {
+            setTextColor(ThemeColors.TEXT_SECONDARY)
+            textSize = 11f
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            visibility = View.GONE
+            setPadding(UiHelpers.dp(context, 2), 0, 0, UiHelpers.dp(context, 6))
+        }
+        leftCol.addView(epPreviewTv)
+
         episodeRecycler = RecyclerView(this).apply {
             layoutManager = LinearLayoutManager(this@DetailActivity)
             adapter = episodeAdapter
@@ -258,7 +327,7 @@ class DetailActivity : AppCompatActivity() {
         }
         leftCol.addView(episodeRecycler)
 
-        // Right Column: Streams
+        // Right Column: Stream Filter Pills + Stream List
         val rightCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.54f)
@@ -267,18 +336,50 @@ class DetailActivity : AppCompatActivity() {
         streamStatusTv = TextView(this).apply {
             text = "Streams"
             setTextColor(ThemeColors.ACCENT)
-            textSize = 14.5f
+            textSize = 14f
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(0, 0, 0, UiHelpers.dp(context, 8))
+            setPadding(0, 0, 0, UiHelpers.dp(context, 6))
         }
+        rightCol.addView(streamStatusTv)
+
+        val filterScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = UiHelpers.dp(context, 8) }
+        }
+        val filterRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        StreamFilter.values().forEach { filter ->
+            val btn = Button(this).apply {
+                text = filter.label
+                isAllCaps = false
+                textSize = 11f
+                isFocusable = true
+                val h = UiHelpers.dp(context, 10)
+                val v = UiHelpers.dp(context, 5)
+                setPadding(h, v, h, v)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { rightMargin = UiHelpers.dp(context, 6) }
+                setOnClickListener {
+                    activeFilter = filter
+                    applyStreamFilter()
+                }
+            }
+            filterButtons[filter] = btn
+            filterRow.addView(btn)
+        }
+        filterScroll.addView(filterRow)
+        rightCol.addView(filterScroll)
+        updateFilterButtonStyles()
 
         streamRecycler = RecyclerView(this).apply {
             layoutManager = LinearLayoutManager(this@DetailActivity)
             adapter = streamAdapter
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
-
-        rightCol.addView(streamStatusTv)
         rightCol.addView(streamRecycler)
 
         root.addView(leftCol)
@@ -296,18 +397,81 @@ class DetailActivity : AppCompatActivity() {
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_BACK && pendingAutoPlay) {
+            pendingAutoPlay = false
+            updateQuickPlayLabel()
+            UiHelpers.showQuickToast(this, "Auto-play cancelled")
+            return true
+        }
         if (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
             val delta = if (keyCode == KeyEvent.KEYCODE_VOLUME_UP) 5 else -5
             val updated = TankStorage.updateSettings(this) {
                 it.copy(appVolumePercent = (it.appVolumePercent + delta).coerceIn(0, 200))
             }
-            Toast.makeText(this, "Default App Volume: ${updated.appVolumePercent}%", Toast.LENGTH_SHORT).show()
+            UiHelpers.showQuickToast(this, "Default App Volume: ${updated.appVolumePercent}%")
             return true
         }
         return super.onKeyDown(keyCode, event)
     }
 
+    private fun showMoreActions(anchor: View) {
+        val opts = mutableListOf("Mark as Watched")
+        val hasProgress = TankStorage.getProgressForContent(this, contentId) != null
+        if (hasProgress) opts.add("Remove from Continue Watching")
+        val primaryGenre = contentGenres.firstOrNull()
+        if (!primaryGenre.isNullOrBlank()) opts.add("Browse More $primaryGenre")
+
+        UiHelpers.showTvPickerDialog(
+            context = this,
+            title = contentName,
+            options = opts,
+            selectedIndex = -1,
+            restoreFocusTo = anchor
+        ) { idx ->
+            when (opts[idx]) {
+                "Mark as Watched" -> {
+                    val ep = selectedEpisode
+                    TankStorage.markContentWatched(
+                        context = this,
+                        contentId = contentId,
+                        type = type,
+                        name = contentName,
+                        poster = contentPoster,
+                        videoId = selectedVideoId,
+                        season = ep?.season ?: 0,
+                        episode = ep?.episode ?: 0,
+                        episodeTitle = ep?.title ?: ""
+                    )
+                    epProgressMap = TankStorage.getProgressMapForContent(this, contentId)
+                    if (seasons.isNotEmpty()) renderSeason()
+                    updateQuickPlayLabel()
+                    UiHelpers.showQuickToast(this, "Marked as watched")
+                }
+                "Remove from Continue Watching" -> {
+                    TankStorage.removeContinueWatching(this, contentId)
+                    updateQuickPlayLabel()
+                    UiHelpers.showQuickToast(this, "Removed from Continue Watching")
+                }
+                else -> {
+                    if (!primaryGenre.isNullOrBlank()) {
+                        startActivity(
+                            Intent(this, MainActivity::class.java)
+                                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                                .putExtra("open_browse_type", type)
+                                .putExtra("open_browse_genre", primaryGenre)
+                        )
+                        finish()
+                    }
+                }
+            }
+        }
+    }
+
     private fun updateQuickPlayLabel() {
+        if (pendingAutoPlay) {
+            quickPlayBtn.text = "Starting when ready..."
+            return
+        }
         val saved = TankStorage.getProgressForContent(this, contentId)
         val ep = selectedEpisode
         quickPlayBtn.text = when {
@@ -321,6 +485,20 @@ class DetailActivity : AppCompatActivity() {
         }
     }
 
+    private fun updateEpisodePreview(ep: EpisodeItem) {
+        val datePart = ep.released.take(10).takeIf { it.length == 10 }
+        val text = listOfNotNull(
+            datePart?.let { "Aired $it" },
+            ep.overview.takeIf { it.isNotBlank() }
+        ).joinToString("  •  ")
+        if (text.isNotBlank()) {
+            epPreviewTv.text = text
+            epPreviewTv.visibility = View.VISIBLE
+        } else {
+            epPreviewTv.visibility = View.GONE
+        }
+    }
+
     private fun loadDetails() {
         epProgressMap = TankStorage.getProgressMapForContent(this, contentId)
         updateQuickPlayLabel()
@@ -330,6 +508,7 @@ class DetailActivity : AppCompatActivity() {
             if (detail != null) {
                 contentName = detail.meta.name
                 contentRelease = detail.meta.releaseInfo
+                contentGenres = detail.meta.genres
                 trailerYtId = detail.meta.trailerYtId
                 if (!trailerYtId.isNullOrBlank()) {
                     trailerBtn.visibility = View.VISIBLE
@@ -341,6 +520,15 @@ class DetailActivity : AppCompatActivity() {
                 }
                 titleTv.text = detail.meta.name
                 descTv.text = detail.meta.description.ifBlank { "No synopsis available." }
+
+                val creditParts = buildList {
+                    if (detail.meta.director.isNotBlank()) add("Dir: ${detail.meta.director}")
+                    if (detail.meta.cast.isNotEmpty()) add("Cast: ${detail.meta.cast.take(4).joinToString(", ")}")
+                }
+                if (creditParts.isNotEmpty()) {
+                    creditsTv.text = creditParts.joinToString("  •  ")
+                    creditsTv.visibility = View.VISIBLE
+                }
 
                 metaBadgesRow.removeAllViews()
                 fun addChip(text: String, bg: Int = ThemeColors.BG_SURFACE, fg: Int = ThemeColors.TEXT_SECONDARY) {
@@ -364,7 +552,6 @@ class DetailActivity : AppCompatActivity() {
                     allEpisodes = detail.episodes
                     seasons = allEpisodes.map { it.season }.distinct().sorted()
 
-                    // Smart binge pre-selection: if last-watched episode is completed (>=90%), advance to next episode
                     val saved = TankStorage.getProgressForContent(this@DetailActivity, contentId)
                     val targetEp = resolveStartingEpisode(saved, allEpisodes)
                     seasonIdx = seasons.indexOf(targetEp.season).coerceAtLeast(0)
@@ -375,8 +562,9 @@ class DetailActivity : AppCompatActivity() {
 
                     selectedEpisode = targetEp
                     selectedVideoId = targetEp.id
+                    updateEpisodePreview(targetEp)
                     updateQuickPlayLabel()
-                    loadStreams(targetEp.id, "S${targetEp.season}E${targetEp.episode} •${targetEp.title}")
+                    loadStreams(targetEp.id, "S${targetEp.season}E${targetEp.episode} • ${targetEp.title}")
                 } else {
                     loadStreams(contentId, detail.meta.name)
                 }
@@ -396,8 +584,52 @@ class DetailActivity : AppCompatActivity() {
 
     private fun renderSeason() {
         val s = seasons[seasonIdx]
-        seasonBtn.text = "Season $s of${seasons.size}  ▾"
+        seasonBtn.text = "Season $s of ${seasons.size}  ▾"
         episodeAdapter.submit(allEpisodes.filter { it.season == s }, epProgressMap)
+    }
+
+    private fun updateFilterButtonStyles() {
+        filterButtons.forEach { (filter, btn) ->
+            val sel = filter == activeFilter
+            btn.setTextColor(if (sel) ThemeColors.ACCENT else ThemeColors.TEXT_PRIMARY)
+            btn.background = UiHelpers.focusableBg(
+                this,
+                normalColor = if (sel) ThemeColors.ACCENT_DIM else ThemeColors.BG_SURFACE,
+                radiusDp = 6
+            )
+        }
+    }
+
+    private fun applyStreamFilter(requestListFocus: Boolean = false) {
+        updateFilterButtonStyles()
+        val filtered = when (activeFilter) {
+            StreamFilter.TANK_BEST -> {
+                val friendly = allStreams.filter { it.tankFriendly }
+                friendly.ifEmpty { allStreams }
+            }
+            StreamFilter.RES_1080 -> allStreams.filter { it.resolution == "1080p" }
+            StreamFilter.RES_720 -> allStreams.filter { it.resolution == "720p" }
+            StreamFilter.COMPACT -> allStreams
+                .filter { !it.url.isNullOrBlank() || !it.ytId.isNullOrBlank() }
+                .sortedWith(
+                    compareByDescending<StreamItem> { it.tankFriendly }
+                        .thenBy { if (it.sizeBytes > 0L) it.sizeBytes else Long.MAX_VALUE }
+                )
+            StreamFilter.ALL -> allStreams
+        }
+        visibleStreams = filtered
+        streamAdapter.submit(visibleStreams)
+
+        val ep = selectedEpisode
+        val label = if (ep != null) "S${ep.season}E${ep.episode}" else contentName
+        streamStatusTv.text = when {
+            allStreams.isEmpty() -> "No streams returned for $label."
+            visibleStreams.isEmpty() -> "0 streams match ${activeFilter.label} (${allStreams.size} total)"
+            else -> "${visibleStreams.size} of ${allStreams.size} streams • ${activeFilter.label} • $label"
+        }
+        if (requestListFocus && visibleStreams.isNotEmpty()) {
+            streamRecycler.requestFocus()
+        }
     }
 
     private fun loadStreams(videoId: String, label: String) {
@@ -407,46 +639,55 @@ class DetailActivity : AppCompatActivity() {
             streamStatusTv.text = "No stream addons installed — go to Account & Addons."
             return
         }
+        isFetchingStreams = true
         streamStatusTv.text = "Fetching streams for $label..."
-        currentStreams = emptyList()
+        allStreams = emptyList()
+        visibleStreams = emptyList()
         streamAdapter.submit(emptyList())
 
         scope.launch {
             val streams = AddonEngine.fetchStreams(this@DetailActivity, type, videoId)
-            currentStreams = streams
-            streamAdapter.submit(streams)
-            streamStatusTv.text = if (streams.isEmpty()) {
-                "No streams returned for $label."
-            } else {
-                val friendlyCount = streams.count { it.tankFriendly }
-                "${streams.size} streams ($friendlyCount Tank OK) •$label"
+            isFetchingStreams = false
+            allStreams = streams
+            applyStreamFilter(requestListFocus = !pendingAutoPlay)
+
+            if (pendingAutoPlay) {
+                pendingAutoPlay = false
+                updateQuickPlayLabel()
+                val targetList = visibleStreams.ifEmpty { allStreams }
+                if (targetList.isNotEmpty()) {
+                    launchStream(targetList, 0)
+                } else {
+                    UiHelpers.showQuickToast(this@DetailActivity, "No playable streams found")
+                }
             }
-            if (streams.isNotEmpty()) streamRecycler.requestFocus()
         }
     }
 
     private fun playTrailer() {
         val ytId = trailerYtId ?: return
-        Toast.makeText(this, "Loading trailer...", Toast.LENGTH_SHORT).show()
+        UiHelpers.showQuickToast(this, "Loading trailer...")
         scope.launch {
             val resolved = YouTubeEngine.resolvePlayback(this@DetailActivity, ytId)
             if (resolved.streams.isEmpty()) {
                 if (!SmartTubeHelper.openVideoInClient(this@DetailActivity, ytId)) {
-                    Toast.makeText(
+                    UiHelpers.showQuickToast(
                         this@DetailActivity,
                         "Trailer failed: ${resolved.error ?: "unavailable"}",
-                        Toast.LENGTH_LONG
-                    ).show()
+                        long = true
+                    )
                 }
                 return@launch
             }
             val sessionId = PlaybackSessionStore.put(
                 streams = resolved.streams,
                 externalSubs = resolved.subtitles,
-                youtubeVideoId = resolved.videoId
+                youtubeVideoId = resolved.videoId,
+                relatedYouTubeVideos = resolved.relatedVideos
             )
             startActivity(
                 Intent(this@DetailActivity, PlayerActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                     .putExtra("sessionId", sessionId)
                     .putExtra("contentId", "yt_${resolved.videoId}")
                     .putExtra("type", "youtube")
@@ -458,27 +699,28 @@ class DetailActivity : AppCompatActivity() {
         }
     }
 
-    private fun launchStream(index: Int) {
-        val stream = currentStreams.getOrNull(index) ?: return
+    private fun launchStream(streamList: List<StreamItem>, index: Int) {
+        val stream = streamList.getOrNull(index) ?: return
 
-        // Handle YouTube-ID streams directly through YouTubeEngine
         if (stream.url.isNullOrBlank() && !stream.ytId.isNullOrBlank()) {
-            Toast.makeText(this, "Resolving YouTube stream...", Toast.LENGTH_SHORT).show()
+            UiHelpers.showQuickToast(this, "Resolving YouTube stream...")
             scope.launch {
                 val resolved = YouTubeEngine.resolvePlayback(this@DetailActivity, stream.ytId)
                 if (resolved.streams.isEmpty()) {
                     if (!SmartTubeHelper.openVideoInClient(this@DetailActivity, stream.ytId)) {
-                        Toast.makeText(this@DetailActivity, "Could not resolve YouTube stream", Toast.LENGTH_LONG).show()
+                        UiHelpers.showQuickToast(this@DetailActivity, "Could not resolve YouTube stream", long = true)
                     }
                     return@launch
                 }
                 val sessionId = PlaybackSessionStore.put(
                     streams = resolved.streams,
                     externalSubs = resolved.subtitles,
-                    youtubeVideoId = resolved.videoId
+                    youtubeVideoId = resolved.videoId,
+                    relatedYouTubeVideos = resolved.relatedVideos
                 )
                 startActivity(
                     Intent(this@DetailActivity, PlayerActivity::class.java)
+                        .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                         .putExtra("sessionId", sessionId)
                         .putExtra("contentId", contentId)
                         .putExtra("type", "youtube")
@@ -493,11 +735,11 @@ class DetailActivity : AppCompatActivity() {
 
         val targetUrl = stream.url ?: stream.externalUrl
         if (targetUrl.isNullOrBlank()) {
-            Toast.makeText(
+            UiHelpers.showQuickToast(
                 this,
                 "P2P torrent streams aren't supported. Use HTTP/Debrid streams (AIOStreams, TorBox, RD).",
-                Toast.LENGTH_LONG
-            ).show()
+                long = true
+            )
             return
         }
 
@@ -508,7 +750,7 @@ class DetailActivity : AppCompatActivity() {
                 putExtra("title", contentName)
             }
             runCatching { startActivity(intent) }.onFailure {
-                Toast.makeText(this, "No external video player (e.g. VLC) installed", Toast.LENGTH_LONG).show()
+                UiHelpers.showQuickToast(this, "No external video player (e.g. VLC) installed", long = true)
             }
             return
         }
@@ -520,16 +762,16 @@ class DetailActivity : AppCompatActivity() {
         }
 
         val ep = selectedEpisode
-        val displayTitle = if (ep != null) "$contentName — S${ep.season}E${ep.episode}:${ep.title}" else contentName
+        val displayTitle = if (ep != null) "$contentName — S${ep.season}E${ep.episode}: ${ep.title}" else contentName
 
-        // Primary handoff via PlaybackSessionStore (zero Binder size limit)
         val sessionId = PlaybackSessionStore.put(
-            streams = currentStreams,
+            streams = streamList,
             episodes = allEpisodes
         )
 
         startActivity(
             Intent(this, PlayerActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 .putExtra("sessionId", sessionId)
                 .putExtra("contentId", contentId)
                 .putExtra("type", type)
@@ -551,6 +793,7 @@ class DetailActivity : AppCompatActivity() {
     }
 
     private class EpisodeAdapter(
+        private val onFocus: (EpisodeItem) -> Unit,
         private val onClick: (EpisodeItem) -> Unit
     ) : RecyclerView.Adapter<EpisodeAdapter.VH>() {
 
@@ -601,13 +844,16 @@ class DetailActivity : AppCompatActivity() {
 
         override fun onBindViewHolder(holder: VH, position: Int) {
             val ep = items[position]
-            holder.title.text = "E${ep.episode}  •${ep.title}"
+            holder.title.text = "E${ep.episode}  •  ${ep.title}"
             val w = progress[ep.id]
             holder.badge.text = when {
                 w == null -> ""
                 w.isCompleted -> "✓ Watched"
                 w.progressPercent > 0 -> "${w.progressPercent}%"
                 else -> ""
+            }
+            holder.row.setOnFocusChangeListener { _, hasFocus ->
+                if (hasFocus) onFocus(ep)
             }
             holder.row.setOnClickListener { onClick(ep) }
         }
@@ -698,7 +944,7 @@ class DetailActivity : AppCompatActivity() {
             addTag(s.audio, ThemeColors.BG_RAIL, ThemeColors.TEXT_SECONDARY)
             addTag(s.sizeText, ThemeColors.BG_RAIL, ThemeColors.ACCENT)
 
-            holder.titleTv.text = "[${s.addonName}]${s.title}"
+            holder.titleTv.text = "[${s.addonName}] ${s.title}"
             holder.card.setOnClickListener { onClick(position) }
         }
     }

@@ -17,8 +17,8 @@ android {
         applicationId = "com.nuvio.tank"
         minSdk = 21          // Fire OS 5.2.9.5 = Android 5.1 (API 22)
         targetSdk = 34
-        versionCode = 4
-        versionName = "0.4.0"
+        versionCode = 5
+        versionName = "0.5.0"
         multiDexEnabled = true
     }
 

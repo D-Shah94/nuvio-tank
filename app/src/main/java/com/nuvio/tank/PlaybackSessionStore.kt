@@ -7,11 +7,13 @@ data class PlaybackSessionPayload(
     val liveChannels: List<LiveChannel> = emptyList(),
     val liveChannelIndex: Int = 0,
     val externalSubs: List<ExternalSubtitle> = emptyList(),
-    val youtubeVideoId: String? = null
+    val youtubeVideoId: String? = null,
+    val relatedYouTubeVideos: List<YouTubeVideoItem> = emptyList()
 )
 
 object PlaybackSessionStore {
     private var nextId = 1L
+
     @Volatile
     private var current: PlaybackSessionPayload? = null
 
@@ -22,7 +24,8 @@ object PlaybackSessionStore {
         liveChannels: List<LiveChannel> = emptyList(),
         liveChannelIndex: Int = 0,
         externalSubs: List<ExternalSubtitle> = emptyList(),
-        youtubeVideoId: String? = null
+        youtubeVideoId: String? = null,
+        relatedYouTubeVideos: List<YouTubeVideoItem> = emptyList()
     ): Long {
         val id = nextId++
         current = PlaybackSessionPayload(
@@ -32,7 +35,8 @@ object PlaybackSessionStore {
             liveChannels = liveChannels,
             liveChannelIndex = liveChannelIndex,
             externalSubs = externalSubs,
-            youtubeVideoId = youtubeVideoId
+            youtubeVideoId = youtubeVideoId,
+            relatedYouTubeVideos = relatedYouTubeVideos
         )
         return id
     }

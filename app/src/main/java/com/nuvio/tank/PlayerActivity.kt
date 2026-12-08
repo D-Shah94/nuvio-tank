@@ -20,7 +20,6 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import android.widget.Toast
 import androidx.annotation.OptIn
 import androidx.appcompat.app.AppCompatActivity
 import androidx.media3.common.C
@@ -62,7 +61,7 @@ import kotlin.math.pow
 class PlayerActivity : AppCompatActivity() {
 
     private enum class MenuPage {
-        ROOT, SUBTITLES, SUBTITLE_STYLE, AUDIO, VOLUME, ASPECT, SPEED, STREAMS, CHANNELS
+        ROOT, SUBTITLES, SUBTITLE_STYLE, AUDIO, VOLUME, ASPECT, SPEED, STREAMS, CHANNELS, SLEEP_TIMER, RELATED_YT
     }
 
     private val scope = MainScope()
@@ -78,6 +77,7 @@ class PlayerActivity : AppCompatActivity() {
     // Custom non-focus-stealing HUD & overlays
     private lateinit var topOverlayBar: LinearLayout
     private lateinit var titleText: TextView
+    private lateinit var hintText: TextView
     private lateinit var topSubsBtn: Button
     private lateinit var topAudioBtn: Button
     private lateinit var topStreamsBtn: Button
@@ -95,6 +95,7 @@ class PlayerActivity : AppCompatActivity() {
     private lateinit var volumeLabel: TextView
     private lateinit var volumeBarFill: View
     private lateinit var statsOverlay: TextView
+    private lateinit var skipSegmentBanner: Button
     private lateinit var nextEpBanner: Button
     private lateinit var quickMenuDrawer: FrameLayout
     private lateinit var quickMenuScroll: ScrollView
@@ -121,6 +122,20 @@ class PlayerActivity : AppCompatActivity() {
     private var currentLiveChannelIdx = 0
     private var externalSubs: List<ExternalSubtitle> = emptyList()
     private var activeExternalSub: ExternalSubtitle? = null
+    private var relatedYouTubeVideos: List<YouTubeVideoItem> = emptyList()
+
+    // Skip Intro / SponsorBlock state
+    private var skipSegments: List<SkipSegment> = emptyList()
+    private val skippedSegmentIds = HashSet<String>()
+    private var activeManualSkipSegment: SkipSegment? = null
+
+    // External Subtitle Sync Offset state (-5000ms..+5000ms, 650ms debounced reload)
+    private var subtitleOffsetMs = 0L
+    private var subtitleShiftDebounceJob: Job? = null
+
+    // Sleep Timer state
+    private var sleepDeadlineMs = 0L
+    private var sleepAtEndOfTitle = false
 
     // Playback, HUD, Menu & Key State
     private var appVolumePercent = 100 // 0..200 (0..100 perceptual curve, 105..200 LoudnessEnhancer)
@@ -138,6 +153,8 @@ class PlayerActivity : AppCompatActivity() {
     private var userManuallyPickedAudio = false
     private var lastAudioTrackSignature = ""
     private var autoSubApplied = false
+    private var lastCloudPushedVideoId = ""
+    private var lastCloudPushedPosMs = -1L
 
     // Symmetric DOWN/UP key tracker to prevent leaked ACTION_UP events
     private val consumedDownKeys = HashSet<Int>()
@@ -145,26 +162,53 @@ class PlayerActivity : AppCompatActivity() {
     private var volumeHideJob: Job? = null
     private var hudHideJob: Job? = null
     private var progressTickJob: Job? = null
+    private var skipCheckJob: Job? = null
     private var seekRefreshJob: Job? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
-        contentId = intent.getStringExtra("contentId") ?: ""
-        contentType = intent.getStringExtra("type") ?: "movie"
-        contentName = intent.getStringExtra("contentName") ?: ""
-        contentPoster = intent.getStringExtra("contentPoster")
-        videoId = intent.getStringExtra("videoId") ?: contentId
-        displayTitle = intent.getStringExtra("displayTitle") ?: contentName
-        seasonNum = intent.getIntExtra("season", 0)
-        episodeNum = intent.getIntExtra("episode", 0)
-        episodeTitle = intent.getStringExtra("episodeTitle") ?: ""
-        resumePosMs = intent.getLongExtra("resumePosMs", 0L)
-        isLiveTv = intent.getBooleanExtra("isLiveTv", false) || contentType == "live"
-        currentStreamIdx = intent.getIntExtra("streamIndex", 0)
+        appVolumePercent = TankStorage.getSettings(this).appVolumePercent.coerceIn(0, 200)
+        if (appVolumePercent > 0) preMuteVolume = appVolumePercent
 
-        val sessionId = intent.getLongExtra("sessionId", -1L)
+        buildLayout()
+        if (!loadSessionFromIntent(intent)) {
+            UiHelpers.showQuickToast(this, "No playable streams passed")
+            finish()
+            return
+        }
+        startProgressTicker()
+        startSkipAndSleepLoop()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        saveProgressNow(pushToCloud = true)
+        closeQuickMenu()
+        hideAllHud()
+        subtitleShiftDebounceJob?.cancel()
+        if (!loadSessionFromIntent(intent)) {
+            UiHelpers.showQuickToast(this, "Could not load cast stream")
+        }
+    }
+
+    private fun loadSessionFromIntent(srcIntent: Intent): Boolean {
+        contentId = srcIntent.getStringExtra("contentId") ?: ""
+        contentType = srcIntent.getStringExtra("type") ?: "movie"
+        contentName = srcIntent.getStringExtra("contentName") ?: ""
+        contentPoster = srcIntent.getStringExtra("contentPoster")
+        videoId = srcIntent.getStringExtra("videoId") ?: contentId
+        displayTitle = srcIntent.getStringExtra("displayTitle") ?: contentName
+        seasonNum = srcIntent.getIntExtra("season", 0)
+        episodeNum = srcIntent.getIntExtra("episode", 0)
+        episodeTitle = srcIntent.getStringExtra("episodeTitle") ?: ""
+        resumePosMs = srcIntent.getLongExtra("resumePosMs", 0L)
+        isLiveTv = srcIntent.getBooleanExtra("isLiveTv", false) || contentType == "live"
+        currentStreamIdx = srcIntent.getIntExtra("streamIndex", 0)
+
+        val sessionId = srcIntent.getLongExtra("sessionId", -1L)
         val payload = PlaybackSessionStore.get(sessionId)
         if (payload != null) {
             streams = payload.streams
@@ -173,30 +217,40 @@ class PlayerActivity : AppCompatActivity() {
             currentLiveChannelIdx = payload.liveChannelIndex
             externalSubs = payload.externalSubs
             youtubeVideoId = payload.youtubeVideoId
+            relatedYouTubeVideos = payload.relatedYouTubeVideos
         } else {
-            streams = AddonEngine.deserializeStreams(intent.getStringExtra("streamsJson"))
-            episodes = AddonEngine.deserializeEpisodes(intent.getStringExtra("episodesJson"))
+            streams = AddonEngine.deserializeStreams(srcIntent.getStringExtra("streamsJson"))
+            episodes = AddonEngine.deserializeEpisodes(srcIntent.getStringExtra("episodesJson"))
+            liveChannels = emptyList()
+            currentLiveChannelIdx = 0
+            externalSubs = emptyList()
+            youtubeVideoId = null
+            relatedYouTubeVideos = emptyList()
         }
 
         if (youtubeVideoId.isNullOrBlank()) {
             youtubeVideoId = streams.getOrNull(currentStreamIdx)?.ytId
         }
 
-        appVolumePercent = TankStorage.getSettings(this).appVolumePercent.coerceIn(0, 200)
-        if (appVolumePercent > 0) preMuteVolume = appVolumePercent
+        if (streams.isEmpty()) return false
 
-        if (streams.isEmpty()) {
-            Toast.makeText(this, "No playable streams passed", Toast.LENGTH_SHORT).show()
-            finish()
-            return
-        }
+        titleText.text = displayTitle
+        updateHintText()
+        updateTopBarVisibility()
 
-        buildLayout()
+        skipSegments = emptyList()
+        skippedSegmentIds.clear()
+        activeManualSkipSegment = null
+        skipSegmentBanner.visibility = View.GONE
+        nextEpBanner.visibility = View.GONE
+        subtitleOffsetMs = 0L
+
         if (!isLiveTv && contentType != "youtube" && externalSubs.isEmpty()) {
             fetchExternalSubtitlesAsync()
         }
+        fetchSkipSegmentsAsync()
         startStream(currentStreamIdx, if (isLiveTv) 0L else resumePosMs)
-        startProgressTicker()
+        return true
     }
 
     // =========================================================================
@@ -212,7 +266,6 @@ class PlayerActivity : AppCompatActivity() {
             )
         }
 
-        // Disable Media3's built-in controller so UP/DOWN never gets hijacked by PlayerView
         playerView = PlayerView(this).apply {
             setBackgroundColor(Color.BLACK)
             useController = false
@@ -230,7 +283,7 @@ class PlayerActivity : AppCompatActivity() {
         topOverlayBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor("#D90B0C12"))
+            setBackgroundColor(Color.parseColor("#D90A0B11"))
             val hPad = UiHelpers.dp(context, 18)
             val vPad = UiHelpers.dp(context, 10)
             setPadding(hPad, vPad, hPad, vPad)
@@ -255,12 +308,8 @@ class PlayerActivity : AppCompatActivity() {
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
-        val hintText = TextView(this).apply {
-            text = if (isLiveTv) {
-                "▲ Focus Buttons / Volume  •  ☰ Menu  •  Back Hide"
-            } else {
-                "▲ Top Controls  •  ◀▶ Seek 15s  •  ☰ Menu  •  Back Hide"
-            }
+        hintText = TextView(this).apply {
+            text = ""
             setTextColor(ThemeColors.TEXT_SECONDARY)
             textSize = 11f
         }
@@ -294,8 +343,6 @@ class PlayerActivity : AppCompatActivity() {
         topChannelsBtn = makeTopPill("Channels") { openQuickMenu(MenuPage.CHANNELS) }
         topMenuBtn = makeTopPill("Menu ☰") { openQuickMenu(MenuPage.ROOT) }
 
-        updateTopBarVisibility()
-
         topOverlayBar.addView(topSubsBtn)
         topOverlayBar.addView(topAudioBtn)
         topOverlayBar.addView(topStreamsBtn)
@@ -306,7 +353,7 @@ class PlayerActivity : AppCompatActivity() {
         // Bottom Lightweight Transport & Seek Bar (never steals DPAD focus)
         bottomSeekBar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#D90B0C12"))
+            setBackgroundColor(Color.parseColor("#D90A0B11"))
             val hPad = UiHelpers.dp(context, 22)
             val vPad = UiHelpers.dp(context, 12)
             setPadding(hPad, vPad, hPad, vPad)
@@ -371,7 +418,7 @@ class PlayerActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_HORIZONTAL
             background = UiHelpers.roundedBg(
                 context,
-                Color.parseColor("#E611131C"),
+                Color.parseColor("#E610121C"),
                 ThemeColors.ACCENT,
                 strokeDp = 1,
                 radiusDp = 10
@@ -409,7 +456,7 @@ class PlayerActivity : AppCompatActivity() {
 
         // Stream Stats Overlay
         statsOverlay = TextView(this).apply {
-            setBackgroundColor(Color.parseColor("#CC0B0C12"))
+            setBackgroundColor(Color.parseColor("#CC0A0B11"))
             setTextColor(Color.parseColor("#A7F3D0"))
             textSize = 11f
             typeface = Typeface.MONOSPACE
@@ -427,14 +474,21 @@ class PlayerActivity : AppCompatActivity() {
         }
         root.addView(statsOverlay)
 
-        // Next Episode Floating Banner
-        nextEpBanner = Button(this).apply {
-            text = "Next Episode  ▶"
+        // Skip Intro / Recap Floating Pill (never auto-steals DPAD focus from ▲▼ Volume!)
+        skipSegmentBanner = Button(this).apply {
+            text = "OK  •  Skip Intro ⏭"
             isAllCaps = false
             setTextColor(Color.WHITE)
             textSize = 13f
             typeface = Typeface.DEFAULT_BOLD
-            background = UiHelpers.focusableBg(context, normalColor = ThemeColors.ACCENT_DIM)
+            isFocusable = false
+            background = UiHelpers.roundedBg(
+                context,
+                Color.parseColor("#E6123A44"),
+                ThemeColors.ACCENT,
+                strokeDp = 2,
+                radiusDp = 8
+            )
             val h = UiHelpers.dp(context, 16)
             val v = UiHelpers.dp(context, 10)
             setPadding(h, v, h, v)
@@ -445,7 +499,38 @@ class PlayerActivity : AppCompatActivity() {
                 Gravity.BOTTOM or Gravity.END
             ).apply {
                 rightMargin = UiHelpers.dp(context, 24)
-                bottomMargin = UiHelpers.dp(context, 82)
+                bottomMargin = UiHelpers.dp(context, 84)
+            }
+            setOnClickListener { triggerActiveSkipSegment() }
+        }
+        root.addView(skipSegmentBanner)
+
+        // Next Episode Floating Banner (non-focus-stealing; triggered by OK when visible or click)
+        nextEpBanner = Button(this).apply {
+            text = "Next Episode  ▶"
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            isFocusable = false
+            background = UiHelpers.roundedBg(
+                context,
+                Color.parseColor("#E6123A44"),
+                ThemeColors.ACCENT,
+                strokeDp = 2,
+                radiusDp = 8
+            )
+            val h = UiHelpers.dp(context, 16)
+            val v = UiHelpers.dp(context, 10)
+            setPadding(h, v, h, v)
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.END
+            ).apply {
+                rightMargin = UiHelpers.dp(context, 24)
+                bottomMargin = UiHelpers.dp(context, 84)
             }
             setOnClickListener { playNextEpisode() }
         }
@@ -453,10 +538,10 @@ class PlayerActivity : AppCompatActivity() {
 
         // Right-Side Scroll-Preserving Direct-Picker Quick Menu Drawer
         quickMenuDrawer = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#F211131C"))
+            setBackgroundColor(Color.parseColor("#F210121C"))
             visibility = View.GONE
             layoutParams = FrameLayout.LayoutParams(
-                UiHelpers.dp(context, 340),
+                UiHelpers.dp(context, 344),
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 Gravity.END
             )
@@ -472,6 +557,14 @@ class PlayerActivity : AppCompatActivity() {
         root.addView(quickMenuDrawer)
 
         setContentView(root)
+    }
+
+    private fun updateHintText() {
+        hintText.text = when {
+            isLiveTv && liveChannels.size > 1 -> "▲ Top Controls / Volume  •  ◀▶ Zap Channels  •  ☰ Menu"
+            isLiveTv -> "▲ Top Controls / Volume  •  ☰ Menu  •  Back Hide"
+            else -> "▲ Top Controls  •  ◀▶ Seek 15s  •  ☰ Menu  •  Back Hide"
+        }
     }
 
     private fun updateTopBarVisibility() {
@@ -518,7 +611,6 @@ class PlayerActivity : AppCompatActivity() {
         hudHideJob?.cancel()
         hudHideJob = scope.launch {
             delay(timeoutMs)
-            // Keep HUD visible if paused and user is actively navigating the Top Pill Bar
             if (interactiveHudOpen && isTopBarFocused() && player?.playWhenReady == false) {
                 return@launch
             }
@@ -560,10 +652,11 @@ class PlayerActivity : AppCompatActivity() {
             playing -> "▶ Playing"
             else -> "⏸ Paused"
         }
-        playStateLabel.text = "$stateWord  •  Vol $appVolumePercent%"
+        val sleepTag = sleepStatusShort()?.let { "  •  🌙 $it" } ?: ""
+        playStateLabel.text = "$stateWord  •  Vol $appVolumePercent%$sleepTag"
 
         if (isLiveTv) {
-            timeLabel.text = "LIVE"
+            timeLabel.text = if (liveChannels.size > 1) "CH ${currentLiveChannelIdx + 1}/${liveChannels.size} • LIVE" else "LIVE"
             seekTrack.visibility = View.GONE
             return
         }
@@ -584,13 +677,13 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // Playback Lifecycle, FFmpeg Stereo Downmix, Smart Track Selection & Failover
+    // Playback Lifecycle, FFmpeg Stereo Downmix (1ch..8ch -> 2ch) & Failover
     // =========================================================================
 
     private fun buildStereoDownmixMatrix(inputChannels: Int): ChannelMixingMatrix {
-        // Explicit ITU/Dolby downmix weights scaled to avoid clipping over Bluetooth A2DP
+        // Explicit ITU/Dolby downmix weights + 1ch mono -> 2ch stereo upmix for Bluetooth A2DP
         val coeffs = when (inputChannels) {
-            1 -> floatArrayOf(1f)
+            1 -> floatArrayOf(1f, 1f) // Upmix mono cleanly to L + R stereo
             2 -> floatArrayOf(1f, 0f, 0f, 1f)
             3 -> floatArrayOf(
                 0.70f, 0.00f, // FL
@@ -638,8 +731,7 @@ class PlayerActivity : AppCompatActivity() {
                 0.00f, 0.32f  // SR
             )
         }
-        val outCh = if (inputChannels == 1) 1 else 2
-        return ChannelMixingMatrix(inputChannels, outCh, coeffs)
+        return ChannelMixingMatrix(inputChannels, 2, coeffs)
     }
 
     private fun startStream(index: Int, seekMs: Long, forceHlsMime: Boolean = false) {
@@ -652,6 +744,7 @@ class PlayerActivity : AppCompatActivity() {
         lastAudioTrackSignature = ""
         autoSubApplied = false
         activeExternalSub = null
+        subtitleOffsetMs = 0L
 
         releasePlayerOnly()
 
@@ -660,7 +753,6 @@ class PlayerActivity : AppCompatActivity() {
         }
         val dataSourceFactory = DefaultDataSource.Factory(this, okHttpFactory)
 
-        // Rock-solid MPEG-TS extraction flags for IPTV live streams
         val extractorsFactory = DefaultExtractorsFactory()
             .setTsExtractorFlags(DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES)
             .setTsExtractorTimestampSearchBytes(188 * 1200)
@@ -668,7 +760,15 @@ class PlayerActivity : AppCompatActivity() {
         val msFactory = DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)
         mediaSourceFactory = msFactory
 
-        // Enable Jellyfin FFmpeg software audio decoder + stereo downmix for 5.1/7.1 over Bluetooth
+        val settings = TankStorage.getSettings(this)
+        // Jellyfin's extension is audio-only, so PREFER keeps hardware H.264 video while guaranteeing
+        // FFmpeg decodes EAC3/AC3/DTS/TrueHD/Opus/FLAC cleanly into our Bluetooth stereo downmixer
+        val extMode = if (settings.preferFfmpegAudio) {
+            DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER
+        } else {
+            DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON
+        }
+
         val renderersFactory = object : DefaultRenderersFactory(this) {
             override fun buildAudioSink(
                 context: Context,
@@ -686,10 +786,8 @@ class PlayerActivity : AppCompatActivity() {
                     .setAudioProcessors(arrayOf(downmix))
                     .build()
             }
-        }.setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
+        }.setExtensionRendererMode(extMode)
             .setEnableDecoderFallback(true)
-
-        val settings = TankStorage.getSettings(this)
 
         val trackSelector = DefaultTrackSelector(this).apply {
             val builder = buildUponParameters()
@@ -735,7 +833,6 @@ class PlayerActivity : AppCompatActivity() {
                 droppedFrames: Int,
                 elapsedMs: Long
             ) {
-                // Detect HEVC software slideshow on MT8127D and failover cleanly to H.264
                 if (isLiveTv || elapsedMs <= 0L) return
                 val dropRatePerSec = (droppedFrames * 1000f) / elapsedMs.toFloat()
                 if (droppedFrames >= 20 && dropRatePerSec >= 12f) {
@@ -748,18 +845,18 @@ class PlayerActivity : AppCompatActivity() {
                             failoverAttempts++
                             val pos = exo.currentPosition.coerceAtLeast(seekMs)
                             val nextS = streams[nextIdx]
-                            Toast.makeText(
+                            UiHelpers.showQuickToast(
                                 this@PlayerActivity,
                                 "Heavy frame drops detected. Switching to ${nextS.resolution} ${nextS.codec}...",
-                                Toast.LENGTH_LONG
-                            ).show()
+                                long = true
+                            )
                             startStream(nextIdx, pos)
                         } else {
-                            Toast.makeText(
+                            UiHelpers.showQuickToast(
                                 this@PlayerActivity,
                                 "Stream is dropping heavy frames. Press ☰ Menu to pick an H.264 stream.",
-                                Toast.LENGTH_LONG
-                            ).show()
+                                long = true
+                            )
                         }
                     }
                 } else {
@@ -788,7 +885,6 @@ class PlayerActivity : AppCompatActivity() {
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                // Live TV fallback: if an extensionless IPTV URL fails progressive parsing, retry as HLS
                 val isParseError = error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ||
                     error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED
                 if (isLiveTv && !forcedHlsRetry && isParseError) {
@@ -803,20 +899,20 @@ class PlayerActivity : AppCompatActivity() {
                     if (nextIdx != null) {
                         failoverAttempts++
                         val nextS = streams[nextIdx]
-                        Toast.makeText(
+                        UiHelpers.showQuickToast(
                             this@PlayerActivity,
                             "Decode failed (${error.errorCodeName}). Switching to: ${nextS.resolution} ${nextS.codec}...",
-                            Toast.LENGTH_LONG
-                        ).show()
+                            long = true
+                        )
                         startStream(nextIdx, resumeAt)
                         return
                     }
                 }
-                Toast.makeText(
+                UiHelpers.showQuickToast(
                     this@PlayerActivity,
                     "Playback error (${error.errorCodeName}). Choose another stream from the menu.",
-                    Toast.LENGTH_LONG
-                ).show()
+                    long = true
+                )
                 openQuickMenu(
                     when {
                         isLiveTv && liveChannels.size > 1 -> MenuPage.CHANNELS
@@ -831,6 +927,12 @@ class PlayerActivity : AppCompatActivity() {
                     failoverAttempts = 0
                     applySoftwareVolume()
                     if (showStats) updateStatsOverlay()
+                } else if (state == Player.STATE_ENDED) {
+                    saveProgressNow(pushToCloud = true)
+                    if (sleepAtEndOfTitle) {
+                        triggerSleepExit("Sleep timer: end of title reached")
+                        return
+                    }
                 }
                 if (seekBarVisible) updateSeekBarUi()
             }
@@ -840,7 +942,7 @@ class PlayerActivity : AppCompatActivity() {
         playerView.player = exo
         if (!isLiveTv) exo.setPlaybackParameters(PlaybackParameters(currentSpeed))
 
-        applyMediaSourceForStream(exo, stream, externalSub = null, forceHlsMime = forceHlsMime)
+        applyMediaSourceForStream(exo, stream, externalSub = null, localSubOverride = null, forceHlsMime = forceHlsMime)
         if (!isLiveTv && seekMs > 5_000) exo.seekTo(seekMs)
         exo.prepare()
         exo.playWhenReady = true
@@ -853,10 +955,11 @@ class PlayerActivity : AppCompatActivity() {
         exo: ExoPlayer,
         stream: StreamItem,
         externalSub: ExternalSubtitle?,
+        localSubOverride: Pair<Uri, String>? = null,
         forceHlsMime: Boolean = false
     ) {
         val videoUrl = stream.url ?: stream.externalUrl ?: return
-        val videoItem = buildMediaItem(videoUrl, externalSub, forceHlsMime)
+        val videoItem = buildMediaItem(videoUrl, externalSub, localSubOverride, forceHlsMime)
         val msFactory = mediaSourceFactory
         val separateAudioUrl = stream.audioUrl
 
@@ -872,6 +975,7 @@ class PlayerActivity : AppCompatActivity() {
     private fun buildMediaItem(
         streamUrl: String,
         externalSub: ExternalSubtitle?,
+        localSubOverride: Pair<Uri, String>? = null,
         forceHlsMime: Boolean = false
     ): MediaItem {
         val builder = MediaItem.Builder().setUri(streamUrl)
@@ -879,14 +983,22 @@ class PlayerActivity : AppCompatActivity() {
             builder.setMimeType(MimeTypes.APPLICATION_M3U8)
         }
         if (externalSub != null) {
-            val lower = externalSub.url.lowercase()
-            val mime = when {
-                lower.contains(".vtt") || lower.contains("fmt=vtt") -> MimeTypes.TEXT_VTT
-                lower.contains(".ttml") || lower.contains("fmt=ttml") || lower.contains("fmt=srv") -> MimeTypes.APPLICATION_TTML
-                lower.contains(".ass") || lower.contains(".ssa") -> MimeTypes.TEXT_SSA
-                else -> MimeTypes.APPLICATION_SUBRIP
+            val subUri: Uri
+            val mime: String
+            if (localSubOverride != null) {
+                subUri = localSubOverride.first
+                mime = localSubOverride.second
+            } else {
+                subUri = Uri.parse(externalSub.url)
+                val lower = externalSub.url.lowercase()
+                mime = when {
+                    lower.contains(".vtt") || lower.contains("fmt=vtt") || lower.contains("fmt=srv") -> MimeTypes.TEXT_VTT
+                    lower.contains(".ttml") || lower.contains("fmt=ttml") -> MimeTypes.APPLICATION_TTML
+                    lower.contains(".ass") || lower.contains(".ssa") -> MimeTypes.TEXT_SSA
+                    else -> MimeTypes.APPLICATION_SUBRIP
+                }
             }
-            val subCfg = MediaItem.SubtitleConfiguration.Builder(Uri.parse(externalSub.url))
+            val subCfg = MediaItem.SubtitleConfiguration.Builder(subUri)
                 .setMimeType(mime)
                 .setLanguage(externalSub.lang)
                 .setLabel("${externalSub.lang} (${externalSub.addonName})")
@@ -895,6 +1007,42 @@ class PlayerActivity : AppCompatActivity() {
             builder.setSubtitleConfigurations(listOf(subCfg))
         }
         return builder.build()
+    }
+
+    // =========================================================================
+    // Debounced External Subtitle Timing Shift (cacheDir + 650ms debounce)
+    // =========================================================================
+
+    private fun scheduleExternalSubtitleShiftReload() {
+        val sub = activeExternalSub ?: return
+        subtitleShiftDebounceJob?.cancel()
+        subtitleShiftDebounceJob = scope.launch {
+            delay(650L)
+            val exo = player ?: return@launch
+            val curStream = streams.getOrNull(currentStreamIdx) ?: return@launch
+            val prepared = SubtitleShiftHelper.prepareShiftedSubtitle(this@PlayerActivity, sub.url, subtitleOffsetMs)
+            if (prepared == null) {
+                UiHelpers.showQuickToast(this@PlayerActivity, "Could not shift external subtitle")
+                return@launch
+            }
+            val curPos = exo.currentPosition
+            val wasPlaying = exo.playWhenReady
+            autoSubApplied = true
+            exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
+                .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                .build()
+            applyMediaSourceForStream(exo, curStream, externalSub = sub, localSubOverride = prepared)
+            exo.seekTo(curPos)
+            exo.prepare()
+            exo.playWhenReady = wasPlaying
+            UiHelpers.showQuickToast(this@PlayerActivity, "Subtitle sync applied (${formatOffsetSec(subtitleOffsetMs)})")
+        }
+    }
+
+    private fun formatOffsetSec(ms: Long): String {
+        val sec = ms / 1000.0
+        return if (ms > 0) String.format("+%.2fs", sec) else String.format("%.2fs", sec)
     }
 
     // =========================================================================
@@ -934,7 +1082,6 @@ class PlayerActivity : AppCompatActivity() {
 
         audioGroups.forEach { group ->
             for (i in 0 until group.length) {
-                // Allow exceeds-capabilities so FFmpeg 5.1/7.1 tracks are never skipped over stereo Bluetooth
                 if (!group.isTrackSupported(i, true)) continue
                 val fmt = group.getTrackFormat(i)
                 var score = 0
@@ -950,12 +1097,12 @@ class PlayerActivity : AppCompatActivity() {
                     when {
                         matchesLanguage(fmt, s.preferredAudioLang) -> score += 200
                         isUnd && !hasExplicitForeignLabel(fmt.label, s.preferredAudioLang) -> score += 20
-                        else -> score -= 120 // Prevents foreign FLAG_DEFAULT (e.g. Polish) from beating untagged English
+                        else -> score -= 120
                     }
                 }
 
                 if ((fmt.selectionFlags and C.SELECTION_FLAG_DEFAULT) != 0) score += 8
-                if (fmt.channelCount >= 6 && !isAd) score += 12 // Prefer full theatrical 5.1/7.1 over 2.0 commentary/AD
+                if (fmt.channelCount >= 6 && !isAd) score += 12
 
                 val mime = fmt.sampleMimeType.orEmpty().lowercase()
                 if (mime.contains("eac3") || mime.contains("ac3") || mime.contains("aac") || mime.contains("dts")) {
@@ -1101,7 +1248,6 @@ class PlayerActivity : AppCompatActivity() {
             val norm = vol / 100.0
             val gain = if (vol == 0) 0f else norm.pow(1.8).toFloat()
             exo?.volume = gain
-            // Release LoudnessEnhancer when not boosting to keep AudioFlinger latency low
             runCatching {
                 loudnessEnhancer?.enabled = false
                 loudnessEnhancer?.release()
@@ -1209,7 +1355,7 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // Clean Subtitles & Aspect Ratio
+    // Clean Subtitles (Bold + Vertical Margin + Outline/Shadow) & Aspect Ratio
     // =========================================================================
 
     private fun applySubtitleStyle() {
@@ -1220,6 +1366,12 @@ class PlayerActivity : AppCompatActivity() {
             0 -> CaptionStyleCompat.EDGE_TYPE_OUTLINE
             1 -> CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW
             else -> CaptionStyleCompat.EDGE_TYPE_NONE
+        }
+        val typeface = if (s.subtitleBold) Typeface.DEFAULT_BOLD else Typeface.SANS_SERIF
+        val bottomFrac = when (s.subtitleBottomMarginLevel) {
+            0 -> 0.05f
+            2 -> 0.13f
+            else -> 0.08f
         }
 
         playerView.subtitleView?.apply {
@@ -1232,11 +1384,11 @@ class PlayerActivity : AppCompatActivity() {
                     Color.TRANSPARENT,
                     edgeType,
                     Color.BLACK,
-                    Typeface.SANS_SERIF
+                    typeface
                 )
             )
             setFixedTextSize(TypedValue.COMPLEX_UNIT_SP, s.subtitleSizeSp)
-            setBottomPaddingFraction(0.08f)
+            setBottomPaddingFraction(bottomFrac)
         }
     }
 
@@ -1249,12 +1401,115 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     // =========================================================================
+    // IntroDB / SponsorBlock & Sleep Timer
+    // =========================================================================
+
+    private fun fetchSkipSegmentsAsync() {
+        val s = TankStorage.getSettings(this)
+        scope.launch {
+            skipSegments = when {
+                isLiveTv -> emptyList()
+                contentType == "youtube" && !youtubeVideoId.isNullOrBlank() && s.enableSponsorBlock ->
+                    IntroSkipEngine.fetchSponsorBlockSegments(youtubeVideoId!!)
+                contentType != "youtube" && s.enableSkipIntro ->
+                    IntroSkipEngine.fetchIntroDbSegments(contentId, contentType, seasonNum, episodeNum, s.autoSkipIntro)
+                else -> emptyList()
+            }
+        }
+    }
+
+    private fun startSkipAndSleepLoop() {
+        skipCheckJob?.cancel()
+        skipCheckJob = scope.launch {
+            while (true) {
+                delay(1000L)
+                evaluateSkipSegments()
+                evaluateSleepTimer()
+            }
+        }
+    }
+
+    private fun evaluateSkipSegments() {
+        val exo = player ?: return
+        if (isLiveTv || !exo.playWhenReady || skipSegments.isEmpty()) {
+            if (skipSegmentBanner.visibility == View.VISIBLE) {
+                activeManualSkipSegment = null
+                skipSegmentBanner.visibility = View.GONE
+            }
+            return
+        }
+
+        val pos = exo.currentPosition
+        val active = skipSegments.firstOrNull { seg ->
+            seg.id !in skippedSegmentIds && pos in seg.startMs until (seg.endMs - 1000L)
+        }
+
+        if (active == null) {
+            activeManualSkipSegment = null
+            if (skipSegmentBanner.visibility == View.VISIBLE) {
+                skipSegmentBanner.visibility = View.GONE
+            }
+            return
+        }
+
+        if (active.autoSkip) {
+            skippedSegmentIds.add(active.id)
+            activeManualSkipSegment = null
+            skipSegmentBanner.visibility = View.GONE
+            exo.seekTo(active.endMs)
+            UiHelpers.showQuickToast(this, "⏭ Skipped ${active.label}")
+        } else {
+            activeManualSkipSegment = active
+            skipSegmentBanner.text = "OK  •  ${active.label} ⏭"
+            if (skipSegmentBanner.visibility != View.VISIBLE && !quickMenuOpen) {
+                nextEpBanner.visibility = View.GONE
+                skipSegmentBanner.visibility = View.VISIBLE
+            }
+        }
+    }
+
+    private fun triggerActiveSkipSegment(): Boolean {
+        val seg = activeManualSkipSegment ?: return false
+        val exo = player ?: return false
+        skippedSegmentIds.add(seg.id)
+        activeManualSkipSegment = null
+        skipSegmentBanner.visibility = View.GONE
+        exo.seekTo(seg.endMs)
+        UiHelpers.showQuickToast(this, "⏭ ${seg.label}")
+        return true
+    }
+
+    private fun sleepStatusShort(): String? {
+        if (sleepAtEndOfTitle) return "End of Title"
+        if (sleepDeadlineMs <= 0L) return null
+        val remMin = (((sleepDeadlineMs - System.currentTimeMillis()) + 59_999L) / 60_000L).coerceAtLeast(1L)
+        return "${remMin}m"
+    }
+
+    private fun evaluateSleepTimer() {
+        if (sleepDeadlineMs > 0L && System.currentTimeMillis() >= sleepDeadlineMs) {
+            triggerSleepExit("Sleep timer reached — stopping playback")
+        }
+    }
+
+    private fun triggerSleepExit(message: String) {
+        sleepDeadlineMs = 0L
+        sleepAtEndOfTitle = false
+        saveProgressNow(pushToCloud = true)
+        player?.pause()
+        UiHelpers.showQuickToast(this, message, long = true)
+        finish()
+    }
+
+    // =========================================================================
     // Scroll & Focus-Preserving Direct-Picker Quick Menu
     // =========================================================================
 
     private fun openQuickMenu(page: MenuPage = MenuPage.ROOT) {
         quickMenuOpen = true
         hideAllHud()
+        skipSegmentBanner.visibility = View.GONE
+        nextEpBanner.visibility = View.GONE
         quickMenuDrawer.visibility = View.VISIBLE
         renderMenuPage(page, preserveFocusKey = null)
     }
@@ -1345,7 +1600,7 @@ class PlayerActivity : AppCompatActivity() {
                     renderMenuPage(MenuPage.ROOT, preserveFocusKey = "root_night")
                 }
                 if (!isLiveTv) {
-                    addBtn("root_subs", "Subtitles  (Embedded & Addons)  ▸") {
+                    addBtn("root_subs", "Subtitles & Sync  ▸") {
                         renderMenuPage(MenuPage.SUBTITLES)
                     }
                     val edgeShort = when (s.subtitleEdgeStyle) {
@@ -1377,6 +1632,15 @@ class PlayerActivity : AppCompatActivity() {
                         renderMenuPage(MenuPage.STREAMS)
                     }
                 }
+                if (relatedYouTubeVideos.isNotEmpty()) {
+                    addBtn("root_related_yt", "Related YouTube Videos (${relatedYouTubeVideos.size})  ▸") {
+                        renderMenuPage(MenuPage.RELATED_YT)
+                    }
+                }
+                val sleepTag = sleepStatusShort() ?: "Off"
+                addBtn("root_sleep", "Sleep Timer  ($sleepTag)  ▸", highlight = sleepTag != "Off") {
+                    renderMenuPage(MenuPage.SLEEP_TIMER)
+                }
                 addBtn(
                     "root_stats",
                     "Stream Stats Overlay: ${if (showStats) "ON" else "OFF"}",
@@ -1396,13 +1660,13 @@ class PlayerActivity : AppCompatActivity() {
                 }
                 addBtn("root_ext", "Open in External Player") {
                     val url = streams.getOrNull(currentStreamIdx)?.url ?: return@addBtn
-                    saveProgressNow()
+                    saveProgressNow(pushToCloud = true)
                     val intent = Intent(Intent.ACTION_VIEW).apply {
                         setDataAndType(Uri.parse(url), "video/*")
                         putExtra("title", displayTitle)
                     }
                     runCatching { startActivity(intent) }.onFailure {
-                        Toast.makeText(this, "No external player installed", Toast.LENGTH_SHORT).show()
+                        UiHelpers.showQuickToast(this, "No external player installed")
                     }
                     closeQuickMenu()
                 }
@@ -1470,6 +1734,21 @@ class PlayerActivity : AppCompatActivity() {
                         renderMenuPage(MenuPage.SUBTITLE_STYLE, preserveFocusKey = key)
                     }
                 }
+                addSection("Weight & Position")
+                addBtn("sub_bold", "Bold Captions: ${if (s.subtitleBold) "ON" else "OFF"}", highlight = s.subtitleBold) {
+                    TankStorage.updateSettings(this) { it.copy(subtitleBold = !it.subtitleBold) }
+                    applySubtitleStyle()
+                    renderMenuPage(MenuPage.SUBTITLE_STYLE, preserveFocusKey = "sub_bold")
+                }
+                listOf(0 to "Position: Low", 1 to "Position: Standard", 2 to "Position: Raised").forEach { (lvl, lbl) ->
+                    val sel = s.subtitleBottomMarginLevel == lvl
+                    val key = "sub_pos_$lvl"
+                    addBtn(key, if (sel) "✓ $lbl" else lbl, highlight = sel) {
+                        TankStorage.updateSettings(this) { it.copy(subtitleBottomMarginLevel = lvl) }
+                        applySubtitleStyle()
+                        renderMenuPage(MenuPage.SUBTITLE_STYLE, preserveFocusKey = key)
+                    }
+                }
                 addSection("Text Color")
                 addBtn("sub_col_w", if (!s.subtitleYellow) "✓ Crisp White" else "Crisp White", highlight = !s.subtitleYellow) {
                     TankStorage.updateSettings(this) { it.copy(subtitleYellow = false) }
@@ -1530,6 +1809,39 @@ class PlayerActivity : AppCompatActivity() {
                 }
             }
 
+            MenuPage.SLEEP_TIMER -> {
+                addHeader("Sleep Timer")
+                addBtn("back", "← Back") { renderMenuPage(MenuPage.ROOT) }
+                val activeOff = !sleepAtEndOfTitle && sleepDeadlineMs <= 0L
+                addBtn("sleep_off", if (activeOff) "✓ Off" else "Off", highlight = activeOff, preferFocus = activeOff) {
+                    sleepDeadlineMs = 0L
+                    sleepAtEndOfTitle = false
+                    UiHelpers.showQuickToast(this, "Sleep timer off")
+                    renderMenuPage(MenuPage.SLEEP_TIMER, preserveFocusKey = "sleep_off")
+                }
+                listOf(15, 30, 45, 60, 90).forEach { mins ->
+                    val key = "sleep_$mins"
+                    addBtn(key, "$mins minutes") {
+                        sleepAtEndOfTitle = false
+                        sleepDeadlineMs = System.currentTimeMillis() + (mins * 60_000L)
+                        UiHelpers.showQuickToast(this, "Sleep timer set for $mins minutes")
+                        renderMenuPage(MenuPage.SLEEP_TIMER, preserveFocusKey = key)
+                    }
+                }
+                if (!isLiveTv) {
+                    addBtn(
+                        "sleep_end",
+                        if (sleepAtEndOfTitle) "✓ End of Current Title" else "End of Current Title",
+                        highlight = sleepAtEndOfTitle
+                    ) {
+                        sleepDeadlineMs = 0L
+                        sleepAtEndOfTitle = true
+                        UiHelpers.showQuickToast(this, "Sleep timer set for end of title")
+                        renderMenuPage(MenuPage.SLEEP_TIMER, preserveFocusKey = "sleep_end")
+                    }
+                }
+            }
+
             MenuPage.AUDIO -> {
                 addHeader("Audio Tracks")
                 addBtn("back", "← Back") { renderMenuPage(MenuPage.ROOT) }
@@ -1566,7 +1878,6 @@ class PlayerActivity : AppCompatActivity() {
                                 exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
                                     .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, i))
                                     .build()
-                                // Keep menu open at exact scroll/focus so user immediately hears the change
                                 scope.launch {
                                     delay(120)
                                     if (quickMenuOpen && currentMenuPage == MenuPage.AUDIO) {
@@ -1580,10 +1891,32 @@ class PlayerActivity : AppCompatActivity() {
             }
 
             MenuPage.SUBTITLES -> {
-                addHeader("Subtitles")
+                addHeader("Subtitles & Sync")
                 addBtn("back", "← Back") { renderMenuPage(MenuPage.ROOT) }
                 addBtn("sub_style_link", "Subtitle Size & Appearance  ▸") {
                     renderMenuPage(MenuPage.SUBTITLE_STYLE)
+                }
+
+                // Real-time debounced external subtitle timing adjustment
+                if (activeExternalSub != null) {
+                    addSection("External Subtitle Timing: ${formatOffsetSec(subtitleOffsetMs)}")
+                    addBtn("sync_minus", "-0.25s  (Show Earlier)") {
+                        subtitleOffsetMs = (subtitleOffsetMs - 250L).coerceAtLeast(-5000L)
+                        scheduleExternalSubtitleShiftReload()
+                        renderMenuPage(MenuPage.SUBTITLES, preserveFocusKey = "sync_minus")
+                    }
+                    addBtn("sync_plus", "+0.25s  (Show Later)") {
+                        subtitleOffsetMs = (subtitleOffsetMs + 250L).coerceAtMost(5000L)
+                        scheduleExternalSubtitleShiftReload()
+                        renderMenuPage(MenuPage.SUBTITLES, preserveFocusKey = "sync_plus")
+                    }
+                    if (subtitleOffsetMs != 0L) {
+                        addBtn("sync_reset", "Reset Timing (0.00s)") {
+                            subtitleOffsetMs = 0L
+                            scheduleExternalSubtitleShiftReload()
+                            renderMenuPage(MenuPage.SUBTITLES, preserveFocusKey = "sync_reset")
+                        }
+                    }
                 }
 
                 val exo = player
@@ -1596,6 +1929,8 @@ class PlayerActivity : AppCompatActivity() {
                         preferFocus = subsDisabled
                     ) {
                         activeExternalSub = null
+                        subtitleOffsetMs = 0L
+                        subtitleShiftDebounceJob?.cancel()
                         exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
                             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
                             .build()
@@ -1608,12 +1943,15 @@ class PlayerActivity : AppCompatActivity() {
                         groups.forEachIndexed { gIdx, group ->
                             for (i in 0 until group.length) {
                                 val fmt = group.getTrackFormat(i)
-                                val selected = group.isTrackSelected(i) && !subsDisabled
+                                val selected = group.isTrackSelected(i) && !subsDisabled && activeExternalSub == null
                                 val langName = UiHelpers.languageDisplayName(fmt.language)
                                 val extra = fmt.label?.takeIf { it.isNotBlank() && !it.equals(langName, true) }
                                 val label = if (extra != null) "$langName • $extra" else langName
                                 val key = "sub_emb_${gIdx}_$i"
                                 addBtn(key, if (selected) "✓ $label" else label, highlight = selected, preferFocus = selected) {
+                                    activeExternalSub = null
+                                    subtitleOffsetMs = 0L
+                                    subtitleShiftDebounceJob?.cancel()
                                     exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
                                         .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
                                         .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, i))
@@ -1639,6 +1977,8 @@ class PlayerActivity : AppCompatActivity() {
                                 val curPos = exo.currentPosition
                                 val curStream = streams.getOrNull(currentStreamIdx) ?: return@addBtn
                                 activeExternalSub = sub
+                                subtitleOffsetMs = 0L
+                                subtitleShiftDebounceJob?.cancel()
                                 autoSubApplied = true
                                 exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
                                     .clearOverridesOfType(C.TRACK_TYPE_TEXT)
@@ -1648,7 +1988,7 @@ class PlayerActivity : AppCompatActivity() {
                                 exo.seekTo(curPos)
                                 exo.prepare()
                                 exo.playWhenReady = true
-                                Toast.makeText(this, "Loaded ${sub.lang} subtitles", Toast.LENGTH_SHORT).show()
+                                UiHelpers.showQuickToast(this, "Loaded ${sub.lang} subtitles")
                                 renderMenuPage(MenuPage.SUBTITLES, preserveFocusKey = key)
                             }
                         }
@@ -1684,6 +2024,19 @@ class PlayerActivity : AppCompatActivity() {
                     }
                 }
             }
+
+            MenuPage.RELATED_YT -> {
+                addHeader("Related YouTube Videos")
+                addBtn("back", "← Back") { renderMenuPage(MenuPage.ROOT) }
+                relatedYouTubeVideos.forEachIndexed { idx, video ->
+                    val dur = if (video.isLive) "LIVE" else UiHelpers.formatDurationSec(video.durationSec)
+                    val label = "${video.title.take(46)}  [$dur]"
+                    addBtn("rel_yt_$idx", label, preferFocus = idx == 0) {
+                        closeQuickMenu()
+                        switchToRelatedYouTube(video)
+                    }
+                }
+            }
         }
 
         val targetView = preserveFocusKey?.let { focusKeyMap[it] } ?: defaultFocus
@@ -1700,16 +2053,18 @@ class PlayerActivity : AppCompatActivity() {
     private fun switchLiveChannel(idx: Int) {
         val ch = liveChannels.getOrNull(idx) ?: return
         currentLiveChannelIdx = idx
+        contentId = "livetv_${ch.channelKey.hashCode()}"
         contentName = ch.name
         displayTitle = "LIVE  •  ${ch.name}"
         titleText.text = displayTitle
+        TankStorage.recordRecentChannel(this, ch.channelKey)
+        UiHelpers.showQuickToast(this, "LIVE (${idx + 1}/${liveChannels.size}): ${ch.name}")
 
         if (ch.url.startsWith("http", ignoreCase = true)) {
-            streams = listOf(StreamItem("Live TV", ch.name, ch.url, null, emptyMap(), resolution = "LIVE"))
+            streams = listOf(StreamItem("Live TV", ch.name, ch.url, null, ch.headers, resolution = "LIVE"))
             updateTopBarVisibility()
             startStream(0, 0L)
         } else if (!ch.addonChannelId.isNullOrBlank()) {
-            Toast.makeText(this, "Switching to ${ch.name}...", Toast.LENGTH_SHORT).show()
             scope.launch {
                 val resolved = AddonEngine.fetchStreams(
                     this@PlayerActivity,
@@ -1717,7 +2072,7 @@ class PlayerActivity : AppCompatActivity() {
                     ch.addonChannelId
                 ).filter { !it.url.isNullOrBlank() }
                 if (resolved.isEmpty()) {
-                    Toast.makeText(this@PlayerActivity, "No stream for ${ch.name}", Toast.LENGTH_LONG).show()
+                    UiHelpers.showQuickToast(this@PlayerActivity, "No stream for ${ch.name}", long = true)
                 } else {
                     streams = resolved
                     updateTopBarVisibility()
@@ -1727,8 +2082,39 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
+    private fun switchToRelatedYouTube(video: YouTubeVideoItem) {
+        TankStorage.recordYouTubeHistory(this, video)
+        UiHelpers.showQuickToast(this, "Loading ${video.title.take(36)}...")
+        scope.launch {
+            val resolved = YouTubeEngine.resolvePlayback(this@PlayerActivity, video.videoId)
+            if (resolved.streams.isEmpty()) {
+                UiHelpers.showQuickToast(this@PlayerActivity, "Could not load video: ${resolved.error ?: "unavailable"}", long = true)
+                return@launch
+            }
+            contentId = "yt_${resolved.videoId}"
+            contentType = "youtube"
+            contentName = resolved.title
+            displayTitle = resolved.title
+            isLiveTv = resolved.isLive
+            youtubeVideoId = resolved.videoId
+            streams = resolved.streams
+            externalSubs = resolved.subtitles
+            relatedYouTubeVideos = resolved.relatedVideos
+            skipSegments = emptyList()
+            skippedSegmentIds.clear()
+            activeManualSkipSegment = null
+            skipSegmentBanner.visibility = View.GONE
+
+            titleText.text = displayTitle
+            updateHintText()
+            updateTopBarVisibility()
+            fetchSkipSegmentsAsync()
+            startStream(0, 0L)
+        }
+    }
+
     // =========================================================================
-    // Symmetric Remote Key Routing (Instant UP/DOWN Volume, Zero ACTION_UP Leaks)
+    // Symmetric Remote Key Routing (Instant ▲▼ Volume, Live ◀▶ Channel Zap)
     // =========================================================================
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -1768,6 +2154,13 @@ class PlayerActivity : AppCompatActivity() {
                 if (interactiveHudOpen || seekBarVisible) {
                     return consume { hideAllHud() }
                 }
+                if (skipSegmentBanner.visibility == View.VISIBLE) {
+                    return consume {
+                        activeManualSkipSegment?.let { skippedSegmentIds.add(it.id) }
+                        activeManualSkipSegment = null
+                        skipSegmentBanner.visibility = View.GONE
+                    }
+                }
                 return super.dispatchKeyEvent(event)
             }
         }
@@ -1801,7 +2194,7 @@ class PlayerActivity : AppCompatActivity() {
                         scheduleHudAutoHide()
                     }
                 }
-                // Instant volume control (even right after seeking with LEFT/RIGHT!)
+                // Instant Bluetooth volume control (works immediately & right after seeking!)
                 return consume { adjustVolume(+5) }
             }
 
@@ -1816,6 +2209,12 @@ class PlayerActivity : AppCompatActivity() {
             }
 
             KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
+                if (isLiveTv && liveChannels.size > 1 && event.repeatCount == 0) {
+                    return consume {
+                        val nextIdx = (currentLiveChannelIdx + 1) % liveChannels.size
+                        switchLiveChannel(nextIdx)
+                    }
+                }
                 if (!isLiveTv && exo.isCurrentMediaItemSeekable) {
                     val stepMs = if (event.repeatCount >= 4) 30_000L else 15_000L
                     return consume {
@@ -1827,6 +2226,12 @@ class PlayerActivity : AppCompatActivity() {
             }
 
             KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_MEDIA_REWIND -> {
+                if (isLiveTv && liveChannels.size > 1 && event.repeatCount == 0) {
+                    return consume {
+                        val prevIdx = (currentLiveChannelIdx - 1 + liveChannels.size) % liveChannels.size
+                        switchLiveChannel(prevIdx)
+                    }
+                }
                 if (!isLiveTv && exo.isCurrentMediaItemSeekable) {
                     val stepMs = if (event.repeatCount >= 4) 30_000L else 15_000L
                     return consume {
@@ -1842,8 +2247,12 @@ class PlayerActivity : AppCompatActivity() {
             }
 
             KeyEvent.KEYCODE_DPAD_CENTER -> {
-                if (nextEpBanner.visibility == View.VISIBLE && nextEpBanner.hasFocus()) {
-                    return super.dispatchKeyEvent(event)
+                // 1-click Skip Intro / Next Episode when their non-focus-stealing banner is shown
+                if (!interactiveHudOpen && skipSegmentBanner.visibility == View.VISIBLE) {
+                    return consume { triggerActiveSkipSegment() }
+                }
+                if (!interactiveHudOpen && nextEpBanner.visibility == View.VISIBLE) {
+                    return consume { playNextEpisode() }
                 }
                 return consume {
                     exo.playWhenReady = !exo.playWhenReady
@@ -1871,7 +2280,7 @@ class PlayerActivity : AppCompatActivity() {
             while (true) {
                 delay(5_000)
                 if (!isLiveTv && contentType != "youtube") {
-                    saveProgressNow()
+                    saveProgressNow(pushToCloud = false)
                     checkNextEpisodePrompt()
                 }
                 if (showStats) updateStatsOverlay()
@@ -1891,8 +2300,10 @@ class PlayerActivity : AppCompatActivity() {
             "${af.channelCount}ch ${af.sampleRate}Hz (${af.sampleMimeType?.substringAfter("/")}) [${UiHelpers.languageDisplayName(af.language)}]"
         } else "Audio: N/A"
         val bufSec = ((exo.bufferedPosition - exo.currentPosition).coerceAtLeast(0)) / 1000
-        val nightTag = if (TankStorage.getSettings(this).nightMode) "ON" else "OFF"
-        statsOverlay.text = "Stream ${currentStreamIdx + 1}/${streams.size}\n$vInfo\n$aInfo\nBuffer: ${bufSec}s • Vol: $appVolumePercent% • Night: $nightTag"
+        val s = TankStorage.getSettings(this)
+        val nightTag = if (s.nightMode) "ON" else "OFF"
+        val decTag = if (s.preferFfmpegAudio) "FFmpeg" else "Sys"
+        statsOverlay.text = "Stream ${currentStreamIdx + 1}/${streams.size} ($decTag)\n$vInfo\n$aInfo\nBuffer: ${bufSec}s • Vol: $appVolumePercent% • Night: $nightTag"
     }
 
     private fun findNextEpisode(): EpisodeItem? {
@@ -1907,8 +2318,8 @@ class PlayerActivity : AppCompatActivity() {
         val next = findNextEpisode() ?: return
         val dur = exo.duration
         val pos = exo.currentPosition
-        if (dur > 60_000 && dur - pos in 1..45_000) {
-            nextEpBanner.text = "Next: S${next.season}E${next.episode} • ${next.title}  ▶"
+        if (dur > 60_000 && dur - pos in 1..45_000 && !quickMenuOpen && skipSegmentBanner.visibility != View.VISIBLE) {
+            nextEpBanner.text = "OK  •  Next: S${next.season}E${next.episode} • ${next.title}  ▶"
             if (nextEpBanner.visibility != View.VISIBLE) {
                 nextEpBanner.visibility = View.VISIBLE
             }
@@ -1919,14 +2330,14 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun playNextEpisode() {
         val next = findNextEpisode() ?: return
-        saveProgressNow()
+        saveProgressNow(pushToCloud = true)
         nextEpBanner.visibility = View.GONE
-        Toast.makeText(this, "Loading S${next.season}E${next.episode}...", Toast.LENGTH_SHORT).show()
+        UiHelpers.showQuickToast(this, "Loading S${next.season}E${next.episode}...")
 
         scope.launch {
             val nextStreams = AddonEngine.fetchStreams(this@PlayerActivity, "series", next.id)
             if (nextStreams.isEmpty()) {
-                Toast.makeText(this@PlayerActivity, "No streams found for next episode", Toast.LENGTH_LONG).show()
+                UiHelpers.showQuickToast(this@PlayerActivity, "No streams found for next episode", long = true)
                 return@launch
             }
             streams = nextStreams
@@ -1938,32 +2349,45 @@ class PlayerActivity : AppCompatActivity() {
             displayTitle = "$contentName — S${next.season}E${next.episode}: ${next.title}"
             titleText.text = displayTitle
             externalSubs = emptyList()
+            skipSegments = emptyList()
+            skippedSegmentIds.clear()
+            activeManualSkipSegment = null
+            skipSegmentBanner.visibility = View.GONE
             fetchExternalSubtitlesAsync()
+            fetchSkipSegmentsAsync()
             startStream(0, 0L)
         }
     }
 
-    private fun saveProgressNow() {
+    private fun saveProgressNow(pushToCloud: Boolean) {
         if (isLiveTv || contentType == "youtube") return
         val exo = player ?: return
         val dur = exo.duration
         val pos = exo.currentPosition
         if (dur > 30_000 && pos > 5_000) {
-            TankStorage.saveWatchProgress(
-                this,
-                WatchProgress(
-                    contentId = contentId,
-                    type = contentType,
-                    name = contentName,
-                    poster = contentPoster,
-                    videoId = videoId,
-                    season = seasonNum,
-                    episode = episodeNum,
-                    episodeTitle = episodeTitle,
-                    positionMs = pos,
-                    durationMs = dur
-                )
+            val progress = WatchProgress(
+                contentId = contentId,
+                type = contentType,
+                name = contentName,
+                poster = contentPoster,
+                videoId = videoId,
+                season = seasonNum,
+                episode = episodeNum,
+                episodeTitle = episodeTitle,
+                positionMs = pos,
+                durationMs = dur
             )
+            TankStorage.saveWatchProgress(this, progress)
+            if (pushToCloud) {
+                val movedEnough = videoId != lastCloudPushedVideoId ||
+                    kotlin.math.abs(pos - lastCloudPushedPosMs) >= 10_000L ||
+                    progress.isCompleted
+                if (movedEnough) {
+                    lastCloudPushedVideoId = videoId
+                    lastCloudPushedPosMs = pos
+                    NuvioCloudSync.pushWatchProgressAsync(this, progress)
+                }
+            }
         }
     }
 
@@ -1987,18 +2411,20 @@ class PlayerActivity : AppCompatActivity() {
     override fun onStop() {
         super.onStop()
         TankStorage.updateSettings(this) { it.copy(appVolumePercent = appVolumePercent) }
-        saveProgressNow()
+        saveProgressNow(pushToCloud = true)
         player?.pause()
     }
 
     override fun onDestroy() {
         super.onDestroy()
         TankStorage.updateSettings(this) { it.copy(appVolumePercent = appVolumePercent) }
-        saveProgressNow()
+        saveProgressNow(pushToCloud = true)
         progressTickJob?.cancel()
+        skipCheckJob?.cancel()
         volumeHideJob?.cancel()
         hudHideJob?.cancel()
         seekRefreshJob?.cancel()
+        subtitleShiftDebounceJob?.cancel()
         releasePlayerOnly()
         scope.cancel()
     }
