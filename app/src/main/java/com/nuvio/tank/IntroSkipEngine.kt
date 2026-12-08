@@ -43,7 +43,7 @@ object IntroSkipEngine {
         runCatching {
             val req = Request.Builder()
                 .url(url)
-                .header("User-Agent", "NuvioTank/0.5")
+                .header("User-Agent", "NuvioTank/0.6")
                 .build()
 
             shortTimeoutClient().newCall(req).execute().use { resp ->
@@ -74,56 +74,6 @@ object IntroSkipEngine {
                     }
                 }
                 out.sortedBy { it.startMs }
-            }
-        }.getOrDefault(emptyList())
-    }
-
-    suspend fun fetchSponsorBlockSegments(youtubeVideoId: String): List<SkipSegment> =
-        withContext(Dispatchers.IO) {
-            val vid = youtubeVideoId.trim()
-            if (vid.isBlank()) return@withContext emptyList()
-
-            val encId = URLEncoder.encode(vid, "UTF-8")
-            val cats = URLEncoder.encode("""["sponsor","selfpromo","interaction"]""", "UTF-8")
-            val url = "https://sponsor.ajay.app/api/skipSegments?videoID=$encId&categories=$cats"
-
-            runCatching {
-                val req = Request.Builder()
-                    .url(url)
-                    .header("User-Agent", "NuvioTank/0.5")
-                    .build()
-
-                shortTimeoutClient().newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) return@use emptyList()
-                    val raw = resp.body?.string().orEmpty().trim()
-                    if (!raw.startsWith("[")) return@use emptyList()
-                    val arr = JSONArray(raw)
-                    val out = mutableListOf<SkipSegment>()
-                    for (i in 0 until arr.length()) {
-                        val item = arr.optJSONObject(i) ?: continue
-                        val seg = item.optJSONArray("segment") ?: continue
-                        if (seg.length() < 2) continue
-                        val startMs = (seg.optDouble(0, -1.0) * 1000.0).toLong()
-                        val endMs = (seg.optDouble(1, -1.0) * 1000.0).toLong()
-                        if (startMs < 0L || endMs <= startMs + 1_500L) continue
-                        val cat = item.optString("category", "sponsor")
-                        val label = when (cat) {
-                            "selfpromo" -> "Self-Promo"
-                            "interaction" -> "Reminder"
-                            else -> "Sponsor"
-                        }
-                        val uuid = item.optString("UUID", "sb_${vid}_$i")
-                        out.add(
-                            SkipSegment(
-                                id = uuid,
-                                startMs = startMs,
-                                endMs = endMs,
-                                label = label,
-                                autoSkip = true
-                            )
-                        )
-                    }
-                    out.sortedBy { it.startMs }
             }
         }.getOrDefault(emptyList()).ifEmpty {
             if (type == "series" && season == 1 && episode > 0) {
@@ -186,6 +136,56 @@ object IntroSkipEngine {
             }
         }.getOrDefault(emptyList())
     }
+
+    suspend fun fetchSponsorBlockSegments(youtubeVideoId: String): List<SkipSegment> =
+        withContext(Dispatchers.IO) {
+            val vid = youtubeVideoId.trim()
+            if (vid.isBlank()) return@withContext emptyList()
+
+            val encId = URLEncoder.encode(vid, "UTF-8")
+            val cats = URLEncoder.encode("""["sponsor","selfpromo","interaction"]""", "UTF-8")
+            val url = "https://sponsor.ajay.app/api/skipSegments?videoID=$encId&categories=$cats"
+
+            runCatching {
+                val req = Request.Builder()
+                    .url(url)
+                    .header("User-Agent", "NuvioTank/0.6")
+                    .build()
+
+                shortTimeoutClient().newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use emptyList()
+                    val raw = resp.body?.string().orEmpty().trim()
+                    if (!raw.startsWith("[")) return@use emptyList()
+                    val arr = JSONArray(raw)
+                    val out = mutableListOf<SkipSegment>()
+                    for (i in 0 until arr.length()) {
+                        val item = arr.optJSONObject(i) ?: continue
+                        val seg = item.optJSONArray("segment") ?: continue
+                        if (seg.length() < 2) continue
+                        val startMs = (seg.optDouble(0, -1.0) * 1000.0).toLong()
+                        val endMs = (seg.optDouble(1, -1.0) * 1000.0).toLong()
+                        if (startMs < 0L || endMs <= startMs + 1_500L) continue
+                        val cat = item.optString("category", "sponsor")
+                        val label = when (cat) {
+                            "selfpromo" -> "Self-Promo"
+                            "interaction" -> "Reminder"
+                            else -> "Sponsor"
+                        }
+                        val uuid = item.optString("UUID", "sb_${vid}_$i")
+                        out.add(
+                            SkipSegment(
+                                id = uuid,
+                                startMs = startMs,
+                                endMs = endMs,
+                                label = label,
+                                autoSkip = true
+                            )
+                        )
+                    }
+                    out.sortedBy { it.startMs }
+                }
+            }.getOrDefault(emptyList())
+        }
 
     suspend fun fetchDeArrowTitle(youtubeVideoId: String): String? = withContext(Dispatchers.IO) {
         val vid = youtubeVideoId.trim()

@@ -602,7 +602,6 @@ object AddonEngine {
             compatScore = score,
             languageBadge = langBadge,
             ytId = ytId,
-            ytId = ytId,
             isYouTube = ytId != null && url == null,
             trashTier = trashTier
         )

@@ -407,7 +407,6 @@ object TankStorage {
             else entry.optString("fp").takeIf { it.isNotBlank() }
         }.getOrNull()
     }
-    }
 
     fun getXtreamConfig(context: Context): XtreamConfig? {
         val raw = prefs(context).getString(KEY_XTREAM, null) ?: return null
