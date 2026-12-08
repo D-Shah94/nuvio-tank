@@ -159,6 +159,9 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
     private var seekBarVisible = false
     private var quickMenuOpen = false
     private var currentMenuPage = MenuPage.ROOT
+    private var openedDirectlyToSubpage = false
+    private var menuLongPressTriggered = false
+    private var imdbIdOverride = ""
 
     private var failoverAttempts = 0
     private var forcedHlsRetry = false
@@ -282,6 +285,7 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
         episodeTitle = srcIntent.getStringExtra("episodeTitle") ?: ""
         resumePosMs = srcIntent.getLongExtra("resumePosMs", 0L)
         expectedRuntimeMs = srcIntent.getLongExtra("expectedRuntimeMs", 0L)
+        imdbIdOverride = srcIntent.getStringExtra("imdbId") ?: ""
         isLiveTv = srcIntent.getBooleanExtra("isLiveTv", false) || contentType == "live"
         currentStreamIdx = srcIntent.getIntExtra("streamIndex", 0)
 
@@ -1552,8 +1556,8 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
                 isLiveTv -> emptyList()
                 contentType == "youtube" && !youtubeVideoId.isNullOrBlank() && s.enableSponsorBlock ->
                     IntroSkipEngine.fetchSponsorBlockSegments(youtubeVideoId!!)
-                contentType != "youtube" && s.enableSkipIntro ->
-                    IntroSkipEngine.fetchIntroDbSegments(contentId, contentType, seasonNum, episodeNum, s.autoSkipIntro)
+                    contentType != "youtube" && s.enableSkipIntro ->
+                    IntroSkipEngine.fetchIntroDbSegments(imdbIdOverride.ifBlank { contentId }, contentType, seasonNum, episodeNum, s.autoSkipIntro)
                 else -> emptyList()
             }
         }
@@ -1647,8 +1651,9 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
     // Scroll & Focus-Preserving Direct-Picker Quick Menu
     // =========================================================================
 
-    private fun openQuickMenu(page: MenuPage = MenuPage.ROOT) {
+        private fun openQuickMenu(page: MenuPage = MenuPage.ROOT) {
         quickMenuOpen = true
+        openedDirectlyToSubpage = (page != MenuPage.ROOT)
         hideAllHud()
         skipSegmentBanner.visibility = View.GONE
         nextEpBanner.visibility = View.GONE
@@ -1658,6 +1663,7 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
 
     private fun closeQuickMenu() {
         quickMenuOpen = false
+        openedDirectlyToSubpage = false
         quickMenuDrawer.visibility = View.GONE
     }
 
@@ -1665,6 +1671,7 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
         val isSamePageRefresh = (page == currentMenuPage && preserveFocusKey != null)
         val savedScrollY = if (isSamePageRefresh) quickMenuScroll.scrollY else 0
 
+        if (page == MenuPage.ROOT) openedDirectlyToSubpage = false
         currentMenuPage = page
         quickMenuContent.removeAllViews()
 
@@ -2311,6 +2318,13 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
 
         // Symmetrically consume ACTION_UP for every key we handled on ACTION_DOWN
         if (event.action == KeyEvent.ACTION_UP) {
+            if (code == KeyEvent.KEYCODE_MENU && consumedDownKeys.remove(code)) {
+                if (!menuLongPressTriggered) {
+                    if (quickMenuOpen) closeQuickMenu() else openQuickMenu(MenuPage.ROOT)
+                }
+                menuLongPressTriggered = false
+                return true
+            }
             if (consumedDownKeys.remove(code)) return true
             return super.dispatchKeyEvent(event)
         }
@@ -2325,19 +2339,30 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
             return true
         }
 
-        // Physical Volume / Mute / Menu keys always work globally inside the player
+        // Physical Volume / Mute / Menu keys (Short-press ☰ = Menu, Hold ☰ = Mute/Unmute)
         when (code) {
             KeyEvent.KEYCODE_VOLUME_UP -> return consume { adjustVolume(+5) }
             KeyEvent.KEYCODE_VOLUME_DOWN -> return consume { adjustVolume(-5) }
             KeyEvent.KEYCODE_VOLUME_MUTE -> return consume { toggleMute() }
-            KeyEvent.KEYCODE_MENU -> return consume {
-                if (quickMenuOpen) closeQuickMenu() else openQuickMenu(MenuPage.ROOT)
+            KeyEvent.KEYCODE_MENU -> {
+                consumedDownKeys.add(code)
+                if (event.repeatCount == 0) {
+                    menuLongPressTriggered = false
+                } else if (event.repeatCount >= 3 && !menuLongPressTriggered) {
+                    menuLongPressTriggered = true
+                    toggleMute()
+                    refreshRemoteStateSnapshot()
+                }
+                return true
             }
             KeyEvent.KEYCODE_BACK -> {
                 if (quickMenuOpen) {
                     return consume {
-                        if (currentMenuPage != MenuPage.ROOT) renderMenuPage(MenuPage.ROOT)
-                        else closeQuickMenu()
+                        if (currentMenuPage != MenuPage.ROOT && !openedDirectlyToSubpage) {
+                            renderMenuPage(MenuPage.ROOT)
+                        } else {
+                            closeQuickMenu()
+                        }
                     }
                 }
                 if (interactiveHudOpen || seekBarVisible) {

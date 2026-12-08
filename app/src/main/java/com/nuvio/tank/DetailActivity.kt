@@ -42,6 +42,7 @@ class DetailActivity : AppCompatActivity() {
     private var trailerYtId: String? = null
     private var contentGenres: List<String> = emptyList()
     private var expectedRuntimeMs: Long = 0L
+    private var resolvedImdbId: String? = null
 
     private lateinit var titleTv: TextView
     private lateinit var metaBadgesRow: LinearLayout
@@ -55,10 +56,13 @@ class DetailActivity : AppCompatActivity() {
     private lateinit var epPreviewTv: TextView
     private lateinit var episodeRecycler: RecyclerView
     private lateinit var streamStatusTv: TextView
+    private lateinit var addonFilterScroll: HorizontalScrollView
+    private lateinit var addonFilterRow: LinearLayout
     private lateinit var streamRecycler: RecyclerView
 
     private val filterButtons = mutableMapOf<StreamFilter, Button>()
     private var activeFilter = StreamFilter.TANK_BEST
+    private var activeAddonFilter: String? = null
 
     private var allEpisodes: List<EpisodeItem> = emptyList()
     private var seasons: List<Int> = emptyList()
@@ -343,6 +347,18 @@ class DetailActivity : AppCompatActivity() {
         }
         rightCol.addView(streamStatusTv)
 
+        addonFilterScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = UiHelpers.dp(context, 6) }
+        }
+        addonFilterRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        addonFilterScroll.addView(addonFilterRow)
+        rightCol.addView(addonFilterScroll)
+
         val filterScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
             layoutParams = LinearLayout.LayoutParams(
@@ -505,13 +521,16 @@ class DetailActivity : AppCompatActivity() {
         updateQuickPlayLabel()
 
         scope.launch {
-            val detail = AddonEngine.fetchMeta(type, contentId)
+            val detail = AddonEngine.fetchMeta(this@DetailActivity, type, contentId)
             if (detail != null) {
                 contentName = detail.meta.name
                 contentRelease = detail.meta.releaseInfo
                 contentGenres = detail.meta.genres
                 expectedRuntimeMs = AddonEngine.parseRuntimeMs(detail.meta.runtime)
+                resolvedImdbId = detail.meta.imdbId
                 trailerYtId = detail.meta.trailerYtId
+                // Keep synced Continue Watching title/poster fresh if opened from a tmdb: cloud item
+                TankStorage.updateWatchProgressMeta(this@DetailActivity, contentId, contentName, detail.meta.poster)
                 if (!trailerYtId.isNullOrBlank()) {
                     trailerBtn.visibility = View.VISIBLE
                 }
@@ -602,22 +621,70 @@ class DetailActivity : AppCompatActivity() {
         }
     }
 
+    private fun rebuildAddonFilterChips() {
+        addonFilterRow.removeAllViews()
+        val addonNames = allStreams.map { it.addonName }.distinct()
+        if (addonNames.size <= 1) {
+            addonFilterScroll.visibility = View.GONE
+            activeAddonFilter = null
+            return
+        }
+        addonFilterScroll.visibility = View.VISIBLE
+
+        val tabs: List<Pair<String?, String>> =
+            listOf(null to "All (${allStreams.size})") +
+                addonNames.map { name -> name to "$name (${allStreams.count { it.addonName == name }})" }
+
+        tabs.forEach { (key, label) ->
+            val sel = activeAddonFilter == key
+            addonFilterRow.addView(Button(this).apply {
+                text = label
+                isAllCaps = false
+                textSize = 11f
+                setTextColor(if (sel) ThemeColors.ACCENT else ThemeColors.TEXT_PRIMARY)
+                background = UiHelpers.focusableBg(
+                    this@DetailActivity,
+                    normalColor = if (sel) ThemeColors.ACCENT_DIM else ThemeColors.BG_RAIL,
+                    radiusDp = 6
+                )
+                isFocusable = true
+                val h = UiHelpers.dp(context, 10)
+                val v = UiHelpers.dp(context, 4)
+                setPadding(h, v, h, v)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { rightMargin = UiHelpers.dp(context, 6) }
+                setOnClickListener {
+                    activeAddonFilter = key
+                    rebuildAddonFilterChips()
+                    applyStreamFilter()
+                }
+            })
+        }
+    }
+
     private fun applyStreamFilter(requestListFocus: Boolean = false) {
         updateFilterButtonStyles()
+        val byAddon = if (activeAddonFilter == null) {
+            allStreams
+        } else {
+            allStreams.filter { it.addonName == activeAddonFilter }
+        }
         val filtered = when (activeFilter) {
             StreamFilter.TANK_BEST -> {
-                val friendly = allStreams.filter { it.tankFriendly }
-                friendly.ifEmpty { allStreams }
+                val friendly = byAddon.filter { it.tankFriendly }
+                friendly.ifEmpty { byAddon }
             }
-            StreamFilter.RES_1080 -> allStreams.filter { it.resolution == "1080p" }
-            StreamFilter.RES_720 -> allStreams.filter { it.resolution == "720p" }
-            StreamFilter.COMPACT -> allStreams
+            StreamFilter.RES_1080 -> byAddon.filter { it.resolution == "1080p" }
+            StreamFilter.RES_720 -> byAddon.filter { it.resolution == "720p" }
+            StreamFilter.COMPACT -> byAddon
                 .filter { !it.url.isNullOrBlank() || !it.ytId.isNullOrBlank() }
                 .sortedWith(
                     compareByDescending<StreamItem> { it.tankFriendly }
                         .thenBy { if (it.sizeBytes > 0L) it.sizeBytes else Long.MAX_VALUE }
                 )
-            StreamFilter.ALL -> allStreams
+            StreamFilter.ALL -> byAddon
         }
         visibleStreams = filtered
         streamAdapter.submit(visibleStreams)
@@ -642,15 +709,29 @@ class DetailActivity : AppCompatActivity() {
             return
         }
         isFetchingStreams = true
+        activeAddonFilter = null
+        addonFilterScroll.visibility = View.GONE
         streamStatusTv.text = "Fetching streams for $label..."
         allStreams = emptyList()
         visibleStreams = emptyList()
         streamAdapter.submit(emptyList())
 
+        val ep = selectedEpisode
+        val imdbLookupId = resolvedImdbId?.takeIf { it.startsWith("tt", ignoreCase = true) }?.let { tt ->
+            if (type == "series" && ep != null && ep.season > 0 && ep.episode > 0) "$tt:${ep.season}:${ep.episode}"
+            else tt
+        }
+
         scope.launch {
-            val streams = AddonEngine.fetchStreams(this@DetailActivity, type, videoId)
+            val streams = AddonEngine.fetchStreams(
+                context = this@DetailActivity,
+                type = type,
+                videoId = videoId,
+                preferredImdbVideoId = imdbLookupId
+            )
             isFetchingStreams = false
             allStreams = streams
+            rebuildAddonFilterChips()
             applyStreamFilter(requestListFocus = !pendingAutoPlay)
 
             if (pendingAutoPlay) {
@@ -801,6 +882,7 @@ class DetailActivity : AppCompatActivity() {
                 .putExtra("episodeTitle", ep?.title ?: "")
                 .putExtra("resumePosMs", savedPos)
                 .putExtra("expectedRuntimeMs", expectedRuntimeMs)
+                .putExtra("imdbId", resolvedImdbId ?: "")
                 .putExtra("streamIndex", index)
         )
     }

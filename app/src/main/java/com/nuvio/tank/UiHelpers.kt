@@ -31,8 +31,34 @@ object ThemeColors {
     val BG_RAIL = Color.parseColor("#10121C")
     val BG_SURFACE = Color.parseColor("#171A27")
     val BG_SURFACE_FOCUS = Color.parseColor("#242B42")
-    val ACCENT = Color.parseColor("#00E5FF")
-    val ACCENT_DIM = Color.parseColor("#123A44")
+    @Volatile
+    var ACCENT: Int = Color.parseColor("#00E5FF")
+        private set
+
+    @Volatile
+    var ACCENT_DIM: Int = Color.parseColor("#123A44")
+        private set
+
+    val ACCENT_PRESETS: List<Triple<String, String, Pair<String, String>>> = listOf(
+        Triple("cyan", "Cyan (Default)", "#00E5FF" to "#123A44"),
+        Triple("pink", "Nuvio Pink", "#EC4899" to "#4A1530"),
+        Triple("white", "Pure White", "#F4F6FA" to "#2A3042"),
+        Triple("red", "Cinema Red", "#EF4444" to "#4C1717"),
+        Triple("blue", "Electric Blue", "#3B82F6" to "#152C52"),
+        Triple("purple", "Violet", "#A855F7" to "#361A54"),
+        Triple("green", "Emerald", "#22C55E" to "#123B24"),
+        Triple("orange", "Amber Orange", "#F97316" to "#4D260C")
+    )
+
+    fun applyAccent(key: String) {
+        val preset = ACCENT_PRESETS.firstOrNull { it.first.equals(key, ignoreCase = true) }
+            ?: ACCENT_PRESETS.first()
+        ACCENT = Color.parseColor(preset.third.first)
+        ACCENT_DIM = Color.parseColor(preset.third.second)
+    }
+
+    fun accentLabel(key: String): String =
+        ACCENT_PRESETS.firstOrNull { it.first.equals(key, ignoreCase = true) }?.second ?: "Cyan (Default)"
     val TEXT_PRIMARY = Color.parseColor("#F4F6FA")
     val TEXT_SECONDARY = Color.parseColor("#9DA5B8")
     val TEXT_MUTED = Color.parseColor("#6B748B")

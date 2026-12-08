@@ -7,6 +7,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.security.SecureRandom
+import java.util.UUID
 import javax.crypto.Cipher
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
@@ -25,6 +26,7 @@ data class AddonConfig(
     val description: String = "",
     val hasStreams: Boolean = true,
     val hasSubtitles: Boolean = false,
+    val hasMeta: Boolean = false,
     val catalogs: List<AddonCatalogDef> = emptyList()
 ) {
     val baseUrl: String
@@ -62,6 +64,13 @@ data class WatchProgress(
 
     val isCompleted: Boolean
         get() = durationMs > 0 && progressPercent >= 90
+
+    val progressKey: String
+        get() = if (type == "series" && season > 0 && episode > 0) {
+            "${contentId}_s${season}e${episode}"
+        } else {
+            contentId
+        }
 }
 
 data class LibraryEntry(
@@ -90,25 +99,32 @@ data class TankSettings(
     val useExternalPlayer: Boolean = false,
     val hardwareAwareSort: Boolean = true,
     val autoFailover: Boolean = true,
-    val subtitleSizeSp: Float = 20f,         // 14, 16, 18, 20, 22, 24, 28
+    val subtitleSizeSp: Float = 20f,
     val subtitleYellow: Boolean = false,
-    val subtitleEdgeStyle: Int = 0,          // 0 = Crisp Outline, 1 = Drop Shadow, 2 = Subtle Box
+    val subtitleEdgeStyle: Int = 0,
     val subtitleBold: Boolean = true,
-    val subtitleBottomMarginLevel: Int = 1,  // 0 = Low, 1 = Standard, 2 = Raised
-    val nightMode: Boolean = false,          // Real EQ bass cut + vocal clarity boost
-    val aspectMode: Int = 0,                 // 0 = Fit, 1 = Zoom, 2 = Fill
-    val appVolumePercent: Int = 100,         // 0..200 (0-100 ExoPlayer curve, 105-200 LoudnessEnhancer)
-    val preferredAudioLang: String = "en",   // "en", "ja", "es", "fr", "hi", "de", "auto"
+    val subtitleBottomMarginLevel: Int = 1,
+    val nightMode: Boolean = false,
+    val aspectMode: Int = 0,
+    val appVolumePercent: Int = 100,
+    val preferredAudioLang: String = "en",
     val skipAudioDescription: Boolean = true,
-    val preferredSubLang: String = "en",     // "en", "off", "es", "fr", "ar", "auto"
-    val preferFfmpegAudio: Boolean = true,   // Best for Fire OS 5 monitor + Bluetooth stereo downmix
+    val preferredSubLang: String = "en",
+    val preferFfmpegAudio: Boolean = true,
     val enableSkipIntro: Boolean = true,
     val autoSkipIntro: Boolean = false,
     val enableSponsorBlock: Boolean = true,
     val enableDeArrow: Boolean = true,
-    val cloudPushEnabled: Boolean = false,   // Opt-in write-back to Nuvio Cloud
-    val dohProvider: String = "system",      // "system", "cloudflare", "google", "quad9", "adguard"
-    val customSubtitleFont: String = ""      // filename inside filesDir/fonts/ (empty = system font)
+    val cloudPushEnabled: Boolean = true,
+    val dohProvider: String = "system",
+    val customSubtitleFont: String = "",
+    val accentColor: String = "cyan",
+    val showHeroOnHome: Boolean = true,
+    val showContinueWatchingOnHome: Boolean = true,
+    val showPopularMoviesOnHome: Boolean = true,
+    val showPopularSeriesOnHome: Boolean = true,
+    val showAddonCatalogsOnHome: Boolean = true,
+    val showLiveTvTab: Boolean = true
 )
 
 object TankStorage {
@@ -124,12 +140,23 @@ object TankStorage {
     private const val KEY_LIVE_RECENTS = "iptv_recent_keys"
     private const val KEY_YT_HISTORY = "youtube_history_json"
     private const val KEY_LAST_STREAMS = "last_working_streams_v1"
+    private const val KEY_SEARCH_HISTORY = "search_history_v1"
+    private const val KEY_CLIENT_ID = "origin_client_id"
     private const val KEY_ACCOUNT = "nuvio_account_json"
 
     const val DEFAULT_CINEMETA = "https://v3-cinemeta.strem.io/manifest.json"
 
     private fun prefs(context: Context) =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    fun getOriginClientId(context: Context): String {
+        val p = prefs(context)
+        val existing = p.getString(KEY_CLIENT_ID, null)
+        if (!existing.isNullOrBlank()) return existing
+        val created = "nuvio-tank-${UUID.randomUUID().toString().take(12)}"
+        p.edit().putString(KEY_CLIENT_ID, created).apply()
+        return created
+    }
 
     // --- Addons ---
 
@@ -153,7 +180,8 @@ object TankStorage {
                                 manifestUrl = url,
                                 name = name,
                                 hasStreams = url != DEFAULT_CINEMETA,
-                                hasSubtitles = url != DEFAULT_CINEMETA
+                                hasSubtitles = url != DEFAULT_CINEMETA,
+                                hasMeta = url == DEFAULT_CINEMETA
                             )
                         )
                     }
@@ -179,13 +207,15 @@ object TankStorage {
                         cats.add(AddonCatalogDef(c.optString("type"), c.optString("id"), c.optString("name")))
                     }
                 }
+                val url = o.getString("url")
                 list.add(
                     AddonConfig(
-                        manifestUrl = o.getString("url"),
+                        manifestUrl = url,
                         name = o.optString("name", "Addon"),
                         description = o.optString("desc", ""),
                         hasStreams = o.optBoolean("hasStreams", true),
                         hasSubtitles = o.optBoolean("hasSubtitles", false),
+                        hasMeta = o.optBoolean("hasMeta", url == DEFAULT_CINEMETA),
                         catalogs = cats
                     )
                 )
@@ -199,7 +229,8 @@ object TankStorage {
         name = "Cinemeta",
         description = "Official catalog & metadata provider",
         hasStreams = false,
-        hasSubtitles = false
+        hasSubtitles = false,
+        hasMeta = true
     )
 
     fun saveAddons(context: Context, addons: List<AddonConfig>) {
@@ -216,6 +247,7 @@ object TankStorage {
                     .put("desc", a.description)
                     .put("hasStreams", a.hasStreams)
                     .put("hasSubtitles", a.hasSubtitles)
+                    .put("hasMeta", a.hasMeta)
                     .put("catalogs", cArr)
             )
         }
@@ -231,7 +263,8 @@ object TankStorage {
             manifestUrl = cleanUrl,
             name = "Custom Addon",
             hasStreams = true,
-            hasSubtitles = true
+            hasSubtitles = true,
+            hasMeta = false
         )
 
         val current = getAddons(context).filterNot { it.manifestUrl.equals(cleanUrl, ignoreCase = true) }
@@ -269,7 +302,7 @@ object TankStorage {
 
     fun fetchManifestSync(manifestUrl: String): AddonConfig? {
         return runCatching {
-            val req = Request.Builder().url(manifestUrl).header("User-Agent", "NuvioTank/0.5").build()
+            val req = Request.Builder().url(manifestUrl).header("User-Agent", "NuvioTank/0.7").build()
             NetworkClient.httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@runCatching null
                 val body = resp.body?.string() ?: return@runCatching null
@@ -279,6 +312,7 @@ object TankStorage {
 
                 var hasStreams = false
                 var hasSubtitles = false
+                var hasMeta = false
                 val resArr = json.optJSONArray("resources")
                 if (resArr != null) {
                     for (i in 0 until resArr.length()) {
@@ -290,6 +324,7 @@ object TankStorage {
                         }
                         if (rName.equals("stream", true)) hasStreams = true
                         if (rName.equals("subtitles", true)) hasSubtitles = true
+                        if (rName.equals("meta", true)) hasMeta = true
                     }
                 } else {
                     hasStreams = true
@@ -324,13 +359,14 @@ object TankStorage {
                     description = desc,
                     hasStreams = hasStreams,
                     hasSubtitles = hasSubtitles,
-                    catalogs = cats.take(10)
+                    hasMeta = hasMeta,
+                    catalogs = cats.take(12)
                 )
             }
         }.getOrNull()
     }
 
-    // --- Live TV M3U, Xtream Codes, Favorites & Recents ---
+    // --- Live TV M3U, EPG, Xtream, Custom Fonts & Last Working Streams ---
 
     fun getM3uUrl(context: Context): String =
         prefs(context).getString(KEY_M3U_URL, "") ?: ""
@@ -345,8 +381,6 @@ object TankStorage {
     fun setEpgUrl(context: Context, url: String) {
         prefs(context).edit().putString(KEY_EPG_URL, url.trim()).apply()
     }
-
-    // --- Custom Subtitle Fonts (.ttf / .otf in filesDir/fonts/) ---
 
     fun getFontsDir(context: Context): File =
         File(context.filesDir, "fonts").apply { if (!exists()) mkdirs() }
@@ -373,8 +407,6 @@ object TankStorage {
         }
     }
 
-    // --- 7-Day "Reuse Last Working Link" Cache ---
-
     fun saveLastWorkingStream(context: Context, contentId: String, fingerprint: String) {
         if (contentId.isBlank() || fingerprint.isBlank()) return
         val now = System.currentTimeMillis()
@@ -383,7 +415,6 @@ object TankStorage {
         val obj = runCatching { JSONObject(raw) }.getOrDefault(JSONObject())
         obj.put(contentId, JSONObject().put("fp", fingerprint).put("ts", now))
 
-        // Prune expired entries & cap at 60 titles
         val kept = mutableListOf<Pair<String, JSONObject>>()
         obj.keys().forEach { k ->
             val entry = obj.optJSONObject(k)
@@ -406,6 +437,36 @@ object TankStorage {
             if (entry.optLong("ts", 0L) < cutoff) null
             else entry.optString("fp").takeIf { it.isNotBlank() }
         }.getOrNull()
+    }
+
+    // --- Search History ---
+
+    fun getSearchHistory(context: Context): List<String> {
+        val raw = prefs(context).getString(KEY_SEARCH_HISTORY, null) ?: return emptyList()
+        val list = mutableListOf<String>()
+        runCatching {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                arr.optString(i).trim().takeIf { it.isNotBlank() }?.let { list.add(it) }
+            }
+        }
+        return list
+    }
+
+    fun recordSearchQuery(context: Context, query: String) {
+        val clean = query.trim()
+        if (clean.length < 2) return
+        val updated = getSearchHistory(context)
+            .filterNot { it.equals(clean, ignoreCase = true) }
+            .toMutableList()
+        updated.add(0, clean)
+        val arr = JSONArray()
+        updated.take(10).forEach { arr.put(it) }
+        prefs(context).edit().putString(KEY_SEARCH_HISTORY, arr.toString()).apply()
+    }
+
+    fun clearSearchHistory(context: Context) {
+        prefs(context).edit().remove(KEY_SEARCH_HISTORY).apply()
     }
 
     fun getXtreamConfig(context: Context): XtreamConfig? {
@@ -443,9 +504,6 @@ object TankStorage {
         }
         return set
     }
-
-    fun isFavoriteChannel(context: Context, channelKey: String): Boolean =
-        channelKey in getFavoriteChannels(context)
 
     fun toggleFavoriteChannel(context: Context, channelKey: String): Boolean {
         val set = getFavoriteChannels(context).toMutableSet()
@@ -598,7 +656,7 @@ object TankStorage {
                     WatchProgress(
                         contentId = o.getString("contentId"),
                         type = o.getString("type"),
-                        name = o.getString("name"),
+                        name = o.optString("name", ""),
                         poster = o.optString("poster").takeIf { it.isNotBlank() },
                         videoId = o.getString("videoId"),
                         season = o.optInt("season", 0),
@@ -641,7 +699,7 @@ object TankStorage {
 
     private fun persistContinueWatchingList(context: Context, items: List<WatchProgress>) {
         val arr = JSONArray()
-        items.take(24).forEach { w ->
+        items.sortedByDescending { it.updatedAt }.take(40).forEach { w ->
             arr.put(
                 JSONObject()
                     .put("contentId", w.contentId)
@@ -660,14 +718,28 @@ object TankStorage {
         prefs(context).edit().putString(KEY_HISTORY, arr.toString()).apply()
     }
 
-    fun saveWatchProgress(context: Context, progress: WatchProgress) {
+    fun saveWatchProgress(
+        context: Context,
+        progress: WatchProgress,
+        preserveTimestamp: Boolean = false
+    ) {
         if (progress.contentId.isBlank() || progress.durationMs <= 0L) return
 
-        val existing = getContinueWatching(context)
-            .filterNot { it.contentId == progress.contentId }
-            .toMutableList()
-        existing.add(0, progress.copy(updatedAt = System.currentTimeMillis()))
-        persistContinueWatchingList(context, existing)
+        val ts = if (preserveTimestamp && progress.updatedAt > 0L) progress.updatedAt else System.currentTimeMillis()
+        val prev = getProgressForContent(context, progress.contentId)
+        val mergedName = progress.name.ifBlank { prev?.name.orEmpty() }
+        val mergedPoster = progress.poster ?: prev?.poster
+        val finalProgress = progress.copy(name = mergedName, poster = mergedPoster, updatedAt = ts)
+
+        // Only replace the top Continue Watching entry if this event is newer (or local)
+        val existingList = getContinueWatching(context)
+        if (!preserveTimestamp || prev == null || ts >= prev.updatedAt) {
+            val updated = existingList.filterNot { it.contentId == progress.contentId }.toMutableList()
+            updated.add(0, finalProgress)
+            persistContinueWatchingList(context, updated)
+        } else if (prev.name.isBlank() && mergedName.isNotBlank()) {
+            updateWatchProgressMeta(context, progress.contentId, mergedName, mergedPoster)
+        }
 
         if (progress.type == "series") {
             val key = "ep_progress_${progress.contentId}"
@@ -678,15 +750,34 @@ object TankStorage {
                 JSONObject()
                     .put("pos", progress.positionMs)
                     .put("dur", progress.durationMs)
-                    .put("ts", System.currentTimeMillis())
+                    .put("ts", ts)
             )
             prefs(context).edit().putString(key, obj.toString()).apply()
         }
     }
 
+    fun updateWatchProgressMeta(context: Context, contentId: String, name: String, poster: String?) {
+        val current = getContinueWatching(context)
+        var changed = false
+        val updated = current.map { w ->
+            if (w.contentId == contentId) {
+                changed = true
+                w.copy(
+                    name = name.ifBlank { w.name },
+                    poster = poster ?: w.poster
+                )
+            } else w
+        }
+        if (changed) persistContinueWatchingList(context, updated)
+    }
+
     fun removeContinueWatching(context: Context, contentId: String) {
+        val existing = getProgressForContent(context, contentId)
         val remaining = getContinueWatching(context).filterNot { it.contentId == contentId }
         persistContinueWatchingList(context, remaining)
+        if (existing != null) {
+            NuvioCloudSync.deleteWatchProgressAsync(context, existing.progressKey)
+        }
     }
 
     fun markContentWatched(
@@ -741,7 +832,7 @@ object TankStorage {
 
     fun saveLibrary(context: Context, entries: List<LibraryEntry>) {
         val arr = JSONArray()
-        entries.distinctBy { it.id }.take(200).forEach { item ->
+        entries.distinctBy { it.id }.take(250).forEach { item ->
             arr.put(
                 JSONObject()
                     .put("id", item.id)
@@ -791,9 +882,16 @@ object TankStorage {
             autoSkipIntro = p.getBoolean("set_auto_skip_intro", false),
             enableSponsorBlock = p.getBoolean("set_sponsorblock", true),
             enableDeArrow = p.getBoolean("set_dearrow", true),
-            cloudPushEnabled = p.getBoolean("set_cloud_push", false),
+            cloudPushEnabled = p.getBoolean("set_cloud_push_v7", true),
             dohProvider = p.getString("set_doh_provider", "system") ?: "system",
-            customSubtitleFont = p.getString("set_custom_font", "") ?: ""
+            customSubtitleFont = p.getString("set_custom_font", "") ?: "",
+            accentColor = p.getString("set_accent_color", "cyan") ?: "cyan",
+            showHeroOnHome = p.getBoolean("set_home_hero", true),
+            showContinueWatchingOnHome = p.getBoolean("set_home_cw", true),
+            showPopularMoviesOnHome = p.getBoolean("set_home_movies", true),
+            showPopularSeriesOnHome = p.getBoolean("set_home_series", true),
+            showAddonCatalogsOnHome = p.getBoolean("set_home_addon_cats", true),
+            showLiveTvTab = p.getBoolean("set_show_livetv", true)
         )
     }
 
@@ -819,20 +917,27 @@ object TankStorage {
             .putBoolean("set_auto_skip_intro", next.autoSkipIntro)
             .putBoolean("set_sponsorblock", next.enableSponsorBlock)
             .putBoolean("set_dearrow", next.enableDeArrow)
-            .putBoolean("set_cloud_push", next.cloudPushEnabled)
+            .putBoolean("set_cloud_push_v7", next.cloudPushEnabled)
             .putString("set_doh_provider", next.dohProvider)
             .putString("set_custom_font", next.customSubtitleFont)
+            .putString("set_accent_color", next.accentColor)
+            .putBoolean("set_home_hero", next.showHeroOnHome)
+            .putBoolean("set_home_cw", next.showContinueWatchingOnHome)
+            .putBoolean("set_home_movies", next.showPopularMoviesOnHome)
+            .putBoolean("set_home_series", next.showPopularSeriesOnHome)
+            .putBoolean("set_home_addon_cats", next.showAddonCatalogsOnHome)
+            .putBoolean("set_show_livetv", next.showLiveTvTab)
             .apply()
         return next
     }
 
-    // --- 1-Click JSON Backup & Restore (Excludes Auth Tokens) ---
+    // --- 1-Click JSON Backup & Restore (Optional AES-GCM PIN Encryption) ---
 
     fun exportBackupJson(context: Context, pin: String = ""): String {
         val p = prefs(context)
         val s = getSettings(context)
         val root = JSONObject()
-            .put("version", 6)
+            .put("version", 7)
             .put("m3uUrl", getM3uUrl(context))
             .put("epgUrl", getEpgUrl(context))
             .put("addons", JSONArray(p.getString(KEY_ADDONS, "[]") ?: "[]"))
@@ -874,6 +979,13 @@ object TankStorage {
                 .put("cloudPushEnabled", s.cloudPushEnabled)
                 .put("dohProvider", s.dohProvider)
                 .put("customSubtitleFont", s.customSubtitleFont)
+                .put("accentColor", s.accentColor)
+                .put("showHeroOnHome", s.showHeroOnHome)
+                .put("showContinueWatchingOnHome", s.showContinueWatchingOnHome)
+                .put("showPopularMoviesOnHome", s.showPopularMoviesOnHome)
+                .put("showPopularSeriesOnHome", s.showPopularSeriesOnHome)
+                .put("showAddonCatalogsOnHome", s.showAddonCatalogsOnHome)
+                .put("showLiveTvTab", s.showLiveTvTab)
         )
         val plain = root.toString(2)
         return if (pin.isNotBlank()) encryptWithPin(plain, pin) else plain
@@ -908,7 +1020,7 @@ object TankStorage {
             }
 
             root.optJSONObject("settings")?.let { s ->
-                updateSettings(context) { cur ->
+                val updated = updateSettings(context) { cur ->
                     cur.copy(
                         useExternalPlayer = s.optBoolean("useExternalPlayer", cur.useExternalPlayer),
                         hardwareAwareSort = s.optBoolean("hardwareAwareSort", cur.hardwareAwareSort),
@@ -931,9 +1043,17 @@ object TankStorage {
                         enableDeArrow = s.optBoolean("enableDeArrow", cur.enableDeArrow),
                         cloudPushEnabled = s.optBoolean("cloudPushEnabled", cur.cloudPushEnabled),
                         dohProvider = s.optString("dohProvider", cur.dohProvider),
-                        customSubtitleFont = s.optString("customSubtitleFont", cur.customSubtitleFont)
+                        customSubtitleFont = s.optString("customSubtitleFont", cur.customSubtitleFont),
+                        accentColor = s.optString("accentColor", cur.accentColor),
+                        showHeroOnHome = s.optBoolean("showHeroOnHome", cur.showHeroOnHome),
+                        showContinueWatchingOnHome = s.optBoolean("showContinueWatchingOnHome", cur.showContinueWatchingOnHome),
+                        showPopularMoviesOnHome = s.optBoolean("showPopularMoviesOnHome", cur.showPopularMoviesOnHome),
+                        showPopularSeriesOnHome = s.optBoolean("showPopularSeriesOnHome", cur.showPopularSeriesOnHome),
+                        showAddonCatalogsOnHome = s.optBoolean("showAddonCatalogsOnHome", cur.showAddonCatalogsOnHome),
+                        showLiveTvTab = s.optBoolean("showLiveTvTab", cur.showLiveTvTab)
                     )
                 }
+                ThemeColors.applyAccent(updated.accentColor)
             }
             NetworkClient.rebuildForDnsChange()
             LiveTvEngine.clearCache()
@@ -944,7 +1064,6 @@ object TankStorage {
     }
 
     private fun deriveAesKey(pin: String, salt: ByteArray): SecretKeySpec {
-        // PBKDF2WithHmacSHA1 is natively supported on API 22 (Fire OS 5)
         val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA1")
         val spec = PBEKeySpec(pin.toCharArray(), salt, 65_536, 256)
         return SecretKeySpec(factory.generateSecret(spec).encoded, "AES")

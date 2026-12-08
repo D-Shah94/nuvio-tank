@@ -25,7 +25,8 @@ data class MetaItem(
     val genres: List<String> = emptyList(),
     val trailerYtId: String? = null,
     val cast: List<String> = emptyList(),
-    val director: String = ""
+    val director: String = "",
+    val imdbId: String? = null
 )
 
 data class EpisodeItem(
@@ -73,10 +74,18 @@ data class ExternalSubtitle(
 
 object AddonEngine {
 
-    private suspend fun getJson(url: String): JSONObject? = withContext(Dispatchers.IO) {
+    private suspend fun getJson(url: String, timeoutSec: Long = 20L): JSONObject? = withContext(Dispatchers.IO) {
         runCatching {
-            val req = Request.Builder().url(url).header("User-Agent", "NuvioTank/0.5").build()
-            NetworkClient.httpClient.newCall(req).execute().use { resp ->
+            val client = if (timeoutSec == 20L) {
+                NetworkClient.httpClient
+            } else {
+                NetworkClient.httpClient.newBuilder()
+                    .connectTimeout(timeoutSec, TimeUnit.SECONDS)
+                    .readTimeout(timeoutSec, TimeUnit.SECONDS)
+                    .build()
+            }
+            val req = Request.Builder().url(url).header("User-Agent", "NuvioTank/0.7").build()
+            client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@runCatching null
                 resp.body?.string()?.let { JSONObject(it) }
             }
@@ -187,7 +196,8 @@ object AddonEngine {
         baseUrl: String = TankStorage.DEFAULT_CINEMETA.removeSuffix("/manifest.json"),
         genre: String? = null,
         searchQuery: String? = null,
-        skip: Int = 0
+        skip: Int = 0,
+        timeoutSec: Long = 20L
     ): List<MetaItem> {
         val extras = mutableListOf<String>()
         if (!searchQuery.isNullOrBlank()) {
@@ -205,13 +215,44 @@ object AddonEngine {
             "$baseUrl/catalog/$type/$catalogId/${extras.joinToString("&")}.json"
         }
 
-        val json = getJson(url) ?: return emptyList()
+        val json = getJson(url, timeoutSec = timeoutSec) ?: return emptyList()
         return parseMetaArray(json.optJSONArray("metas"), type)
     }
 
     suspend fun fetchMeta(type: String, id: String): MetaDetail? {
         val base = TankStorage.DEFAULT_CINEMETA.removeSuffix("/manifest.json")
-        val json = getJson("$base/meta/$type/${enc(id)}.json") ?: return null
+        val json = getJson("$base/meta/$type/${enc(id)}.json", timeoutSec = 10L) ?: return null
+        return parseMetaDetail(json, type, id)
+    }
+
+    /**
+     * Resolves metadata across Cinemeta and installed metadata addons (supporting both tt: and tmdb: IDs).
+     */
+    suspend fun fetchMeta(context: Context, type: String, id: String): MetaDetail? {
+        val cinemetaBase = TankStorage.DEFAULT_CINEMETA.removeSuffix("/manifest.json")
+        val addons = TankStorage.getAddons(context)
+            .filter { it.manifestUrl != TankStorage.DEFAULT_CINEMETA }
+        val metaAddonBases = addons.filter { it.hasMeta }.map { it.baseUrl }
+        val catalogAddonBases = addons.filter { !it.hasMeta && it.catalogs.isNotEmpty() }.map { it.baseUrl }
+
+        val candidates = if (id.startsWith("tt", ignoreCase = true)) {
+            (listOf(cinemetaBase) + metaAddonBases).distinct()
+        } else {
+            (metaAddonBases + catalogAddonBases + listOf(cinemetaBase)).distinct()
+        }
+
+        val encId = enc(id)
+        for (base in candidates) {
+            val json = getJson("$base/meta/$type/$encId.json", timeoutSec = 8L) ?: continue
+            val detail = parseMetaDetail(json, type, id)
+            if (detail != null && detail.meta.name.isNotBlank() && detail.meta.name != "Untitled") {
+                return detail
+            }
+        }
+        return null
+    }
+
+    private fun parseMetaDetail(json: JSONObject, type: String, fallbackId: String): MetaDetail? {
         val m = json.optJSONObject("meta") ?: return null
 
         val genres = mutableListOf<String>()
@@ -259,8 +300,12 @@ object AddonEngine {
             }
         }
 
+        val resolvedImdbId = m.optString("imdb_id").takeIf { it.startsWith("tt", ignoreCase = true) }
+            ?: m.optString("id").takeIf { it.startsWith("tt", ignoreCase = true) }
+            ?: fallbackId.takeIf { it.startsWith("tt", ignoreCase = true) }
+
         val item = MetaItem(
-            id = m.optString("id", id),
+            id = m.optString("id", fallbackId).ifBlank { fallbackId },
             type = m.optString("type", type),
             name = m.optString("name", "Untitled"),
             poster = m.optString("poster").takeIf { it.isNotBlank() },
@@ -272,7 +317,8 @@ object AddonEngine {
             genres = genres,
             trailerYtId = trailerYtId,
             cast = cast,
-            director = directorList.joinToString(", ")
+            director = directorList.joinToString(", "),
+            imdbId = resolvedImdbId
         )
 
         val episodes = mutableListOf<EpisodeItem>()
@@ -285,7 +331,7 @@ object AddonEngine {
                 if (season > 0 && ep > 0) {
                     episodes.add(
                         EpisodeItem(
-                            id = v.optString("id", "$id:$season:$ep"),
+                            id = v.optString("id", "$fallbackId:$season:$ep"),
                             title = v.optString("title", v.optString("name", "Episode $ep")),
                             season = season,
                             episode = ep,
@@ -299,68 +345,100 @@ object AddonEngine {
         return MetaDetail(item, episodes.sortedWith(compareBy({ it.season }, { it.episode })))
     }
 
-    suspend fun fetchStreams(context: Context, type: String, videoId: String): List<StreamItem> =
-        coroutineScope {
-            val encodedId = enc(videoId)
-            val settings = TankStorage.getSettings(context)
-            val addons = TankStorage.getAddons(context)
-                .filter { it.manifestUrl != TankStorage.DEFAULT_CINEMETA && it.hasStreams }
+    suspend fun fetchStreams(
+        context: Context,
+        type: String,
+        videoId: String,
+        preferredImdbVideoId: String? = null
+    ): List<StreamItem> {
+        val lookupOrder = buildList {
+            if (!preferredImdbVideoId.isNullOrBlank() &&
+                preferredImdbVideoId.startsWith("tt", ignoreCase = true) &&
+                !videoId.startsWith("tt", ignoreCase = true)
+            ) {
+                add(preferredImdbVideoId)
+                add(videoId)
+            } else {
+                add(videoId)
+                if (!preferredImdbVideoId.isNullOrBlank() && preferredImdbVideoId != videoId) {
+                    add(preferredImdbVideoId)
+                }
+            }
+        }
 
-            val raw = addons.map { addon ->
-                async(Dispatchers.IO) {
-                    val json = getJson("${addon.baseUrl}/stream/$type/$encodedId.json")
-                        ?: return@async emptyList()
-                    val streams = json.optJSONArray("streams") ?: return@async emptyList()
-                    buildList {
-                        for (i in 0 until streams.length()) {
-                            val s = streams.getJSONObject(i)
-                            val directUrl = s.optString("url").takeIf { it.startsWith("http") }
-                            val extUrl = s.optString("externalUrl").takeIf { it.startsWith("http") }
-                            val ytId = s.optString("ytId").takeIf { it.isNotBlank() }
+        val settings = TankStorage.getSettings(context)
+        val addons = TankStorage.getAddons(context)
+            .filter { it.manifestUrl != TankStorage.DEFAULT_CINEMETA && it.hasStreams }
 
-                            // Keep newlines intact for accurate subtitle-line stripping inside analyzeStream
-                            val rawLabel = listOf(
-                                s.optString("name"),
-                                s.optString("title"),
-                                s.optString("description")
-                            ).filter { it.isNotBlank() }.joinToString("\n").ifBlank { "Stream ${i + 1}" }
+        var raw: List<StreamItem> = emptyList()
+        for (queryId in lookupOrder) {
+            raw = fetchStreamsFromAddons(addons, type, queryId, settings)
+            if (raw.isNotEmpty()) break
+        }
 
-                            val headers = mutableMapOf<String, String>()
-                            val reqHeaders = s.optJSONObject("behaviorHints")
-                                ?.optJSONObject("proxyHeaders")
-                                ?.optJSONObject("request")
-                            reqHeaders?.keys()?.forEach { k ->
-                                headers[k] = reqHeaders.optString(k)
-                            }
+        val lastFp = TankStorage.getLastWorkingStream(context, videoId)
+            ?: preferredImdbVideoId?.let { TankStorage.getLastWorkingStream(context, it) }
+        val tagged = if (lastFp != null) {
+            raw.map { s ->
+                if (streamFingerprint(s) == lastFp) {
+                    s.copy(isLastUsed = true, compatScore = s.compatScore + 140)
+                } else s
+            }
+        } else raw
 
-                            add(
-                                analyzeStream(
-                                    addonName = addon.name,
-                                    rawTitle = rawLabel,
-                                    url = directUrl,
-                                    externalUrl = extUrl,
-                                    ytId = ytId,
-                                    headers = headers,
-                                    preferredLang = settings.preferredAudioLang,
-                                    skipAd = settings.skipAudioDescription
-                                )
-                            )
+        return if (settings.hardwareAwareSort) tagged.sortedByDescending { it.compatScore } else tagged
+    }
+
+    private suspend fun fetchStreamsFromAddons(
+        addons: List<AddonConfig>,
+        type: String,
+        videoId: String,
+        settings: TankSettings
+    ): List<StreamItem> = coroutineScope {
+        val encodedId = enc(videoId)
+        addons.map { addon ->
+            async(Dispatchers.IO) {
+                val json = getJson("${addon.baseUrl}/stream/$type/$encodedId.json")
+                    ?: return@async emptyList()
+                val streams = json.optJSONArray("streams") ?: return@async emptyList()
+                buildList {
+                    for (i in 0 until streams.length()) {
+                        val s = streams.getJSONObject(i)
+                        val directUrl = s.optString("url").takeIf { it.startsWith("http") }
+                        val extUrl = s.optString("externalUrl").takeIf { it.startsWith("http") }
+                        val ytId = s.optString("ytId").takeIf { it.isNotBlank() }
+
+                        val rawLabel = listOf(
+                            s.optString("name"),
+                            s.optString("title"),
+                            s.optString("description")
+                        ).filter { it.isNotBlank() }.joinToString("\n").ifBlank { "Stream ${i + 1}" }
+
+                        val headers = mutableMapOf<String, String>()
+                        val reqHeaders = s.optJSONObject("behaviorHints")
+                            ?.optJSONObject("proxyHeaders")
+                            ?.optJSONObject("request")
+                        reqHeaders?.keys()?.forEach { k ->
+                            headers[k] = reqHeaders.optString(k)
                         }
+
+                        add(
+                            analyzeStream(
+                                addonName = addon.name,
+                                rawTitle = rawLabel,
+                                url = directUrl,
+                                externalUrl = extUrl,
+                                ytId = ytId,
+                                headers = headers,
+                                preferredLang = settings.preferredAudioLang,
+                                skipAd = settings.skipAudioDescription
+                            )
+                        )
                     }
                 }
-            }.awaitAll().flatten()
-
-            val lastFp = TankStorage.getLastWorkingStream(context, videoId)
-            val tagged = if (lastFp != null) {
-                raw.map { s ->
-                    if (streamFingerprint(s) == lastFp) {
-                        s.copy(isLastUsed = true, compatScore = s.compatScore + 140)
-                    } else s
-                }
-            } else raw
-
-            if (settings.hardwareAwareSort) tagged.sortedByDescending { it.compatScore } else tagged
-        }
+            }
+        }.awaitAll().flatten()
+    }
 
     /**
      * Strips subtitle-only segments/lines (e.g. "💬 🇪🇸 🇫🇷 🇵🇱" or "Subs: PL, ES") so

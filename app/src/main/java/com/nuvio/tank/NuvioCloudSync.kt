@@ -2,6 +2,9 @@ package com.nuvio.tank
 
 import android.content.Context
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
@@ -89,6 +92,7 @@ object NuvioCloudSync {
         var session = TankStorage.getAccountSession(context)
             ?: return SyncResult(false, "Not signed in to a Nuvio account.")
 
+        // 1. Pull Profiles (refresh token once if 401)
         var profilesResp = postRpc(session.accessToken, "sync_pull_profiles", null)
         if (profilesResp.first == 401) {
             session = refreshTokenIfNeeded(context, session)
@@ -118,7 +122,7 @@ object NuvioCloudSync {
         session = session.copy(activeProfileIndex = activeProfile.profileIndex, profiles = finalProfiles)
         TankStorage.saveAccountSession(context, session)
 
-        // 2. Pull Addons
+        // 2. Pull Addons for active profile
         val addonProfileId = if (activeProfile.usesPrimaryAddons) 1 else activeProfile.profileIndex
         var syncedAddons = 0
         val addonReq = Request.Builder()
@@ -158,11 +162,14 @@ object NuvioCloudSync {
             }
         }
 
-        // 3. Pull Library
+        // 3. Pull Library (also populates a fast lookup table for Watch Progress titles & posters)
         var syncedLibrary = 0
+        val titleLookup = HashMap<String, Pair<String, String?>>()
+        TankStorage.getLibrary(context).forEach { titleLookup[it.id] = it.name to it.poster }
+
         val libBody = JSONObject()
             .put("p_profile_id", activeProfile.profileIndex)
-            .put("p_limit", 200)
+            .put("p_limit", 500)
             .put("p_offset", 0)
         val libResp = postRpc(session.accessToken, "sync_pull_library", libBody)
         if (libResp.first in 200..299 && libResp.second.startsWith("[")) {
@@ -174,13 +181,15 @@ object NuvioCloudSync {
                     val cid = item.optString("content_id")
                     val ctype = item.optString("content_type", "movie")
                     val name = item.optString("name")
+                    val poster = item.optString("poster").takeIf { it.startsWith("http") }
                     if (cid.isNotBlank() && name.isNotBlank()) {
+                        titleLookup[cid] = name to poster
                         cloudLib.add(
                             LibraryEntry(
                                 id = cid,
                                 type = ctype,
                                 name = name,
-                                poster = item.optString("poster").takeIf { it.startsWith("http") },
+                                poster = poster,
                                 releaseInfo = item.optString("release_info", "")
                             )
                         )
@@ -194,45 +203,81 @@ object NuvioCloudSync {
             }
         }
 
-        // 4. Pull Watch Progress
+        // 4. Pull recent Watched Items to grab extra titles for Continue Watching
+        val histBody = JSONObject()
+            .put("p_profile_id", activeProfile.profileIndex)
+            .put("p_page", 1)
+            .put("p_page_size", 150)
+        val histResp = postRpc(session.accessToken, "sync_pull_watched_items", histBody)
+        if (histResp.first in 200..299 && histResp.second.startsWith("[")) {
+            runCatching {
+                val arr = JSONArray(histResp.second)
+                for (i in 0 until arr.length()) {
+                    val h = arr.getJSONObject(i)
+                    val cid = h.optString("content_id")
+                    val title = h.optString("title").replace(Regex("\\s+S\\d+E\\d+.*$", RegexOption.IGNORE_CASE), "").trim()
+                    if (cid.isNotBlank() && title.isNotBlank() && !titleLookup.containsKey(cid)) {
+                        titleLookup[cid] = title to null
+                    }
+                }
+            }
+        }
+
+        // 5. Pull Watch Progress (exact v1.3 spec: position & duration are in ms, NO name/poster returned)
         var syncedProgress = 0
-        val progBody = JSONObject().put("p_profile_id", activeProfile.profileIndex)
+        val progBody = JSONObject()
+            .put("p_profile_id", activeProfile.profileIndex)
+            .put("p_limit", 100)
         val progResp = postRpc(session.accessToken, "sync_pull_watch_progress", progBody)
         if (progResp.first in 200..299 && progResp.second.startsWith("[")) {
             runCatching {
                 val arr = JSONArray(progResp.second)
-                for (i in 0 until arr.length().coerceAtMost(30)) {
-                    val w = arr.getJSONObject(i)
-                    val cid = w.optString("content_id")
-                    val ctype = w.optString("content_type", "movie")
-                    val name = w.optString("name", w.optString("title", ""))
-                    if (cid.isBlank() || name.isBlank()) continue
-                    val rawPos = w.optLong("position_ms", w.optLong("position", w.optLong("current_time", 0L)))
-                    val rawDur = w.optLong("duration_ms", w.optLong("duration", 0L))
-                    val posMs = if (rawDur in 1..20_000) rawPos * 1000L else rawPos
-                    val durMs = if (rawDur in 1..20_000) rawDur * 1000L else rawDur
-                    if (durMs > 0L) {
-                        val season = w.optInt("season", 0)
-                        val episode = w.optInt("episode", 0)
-                        val vid = w.optString("video_id").ifBlank {
-                            if (season > 0 && episode > 0) "$cid:$season:$episode" else cid
-                        }
-                        TankStorage.saveWatchProgress(
-                            context,
-                            WatchProgress(
-                                contentId = cid,
-                                type = ctype,
-                                name = name,
-                                poster = w.optString("poster").takeIf { it.startsWith("http") },
-                                videoId = vid,
-                                season = season,
-                                episode = episode,
-                                positionMs = posMs,
-                                durationMs = durMs
-                            )
-                        )
-                        syncedProgress++
+                // Iterate oldest -> newest so latest episode per show wins cleanly while preserving last_watched
+                val rows = mutableListOf<JSONObject>()
+                for (i in 0 until arr.length()) rows.add(arr.getJSONObject(i))
+                rows.sortBy { it.optLong("last_watched", 0L) }
+
+                for (w in rows) {
+                    val cid = w.optString("content_id").trim()
+                    val ctype = w.optString("content_type", "movie").trim()
+                    if (cid.isBlank()) continue
+
+                    val rawPos = w.optLong("position", 0L)
+                    val rawDur = w.optLong("duration", 0L)
+                    // Official v1.3 API uses milliseconds; guard legacy second-based rows just in case
+                    val posMs = if (rawDur in 1..25_000L) rawPos * 1000L else rawPos
+                    val durMs = if (rawDur in 1..25_000L) rawDur * 1000L else rawDur
+                    if (durMs <= 0L) continue
+
+                    val season = if (w.isNull("season")) 0 else w.optInt("season", 0)
+                    val episode = if (w.isNull("episode")) 0 else w.optInt("episode", 0)
+                    val vid = w.optString("video_id").ifBlank {
+                        if (season > 0 && episode > 0) "$cid:$season:$episode" else cid
                     }
+                    val lastWatched = w.optLong("last_watched", System.currentTimeMillis())
+                        .let { if (it in 1..9_999_999_999L) it * 1000L else it }
+
+                    val known = titleLookup[cid]
+                    val resolvedName = w.optString("name").ifBlank { known?.first ?: "" }
+                    val resolvedPoster = w.optString("poster").takeIf { it.startsWith("http") } ?: known?.second
+
+                    TankStorage.saveWatchProgress(
+                        context = context,
+                        progress = WatchProgress(
+                            contentId = cid,
+                            type = ctype,
+                            name = resolvedName,
+                            poster = resolvedPoster,
+                            videoId = vid,
+                            season = season,
+                            episode = episode,
+                            positionMs = posMs,
+                            durationMs = durMs,
+                            updatedAt = lastWatched
+                        ),
+                        preserveTimestamp = true
+                    )
+                    syncedProgress++
                 }
             }
         }
@@ -247,7 +292,35 @@ object NuvioCloudSync {
         syncAllSync(context)
     }
 
-    // Opt-in async push (strictly disabled unless user turns on Cloud Write-Back in Settings)
+    /**
+     * Hydrates titles & posters for Continue Watching entries synced from Nuvio Cloud
+     * (whose sync_pull_watch_progress payload intentionally omits name & poster).
+     */
+    suspend fun hydrateMissingProgressMeta(context: Context): Boolean = coroutineScope {
+        val missing = TankStorage.getContinueWatching(context)
+            .filter { !it.isCompleted && (it.name.isBlank() || it.poster.isNullOrBlank()) }
+            .take(12)
+        if (missing.isEmpty()) return@coroutineScope false
+
+        val results = missing.map { item ->
+            async(Dispatchers.IO) {
+                val detail = AddonEngine.fetchMeta(context, item.type, item.contentId)
+                if (detail != null && (detail.meta.name.isNotBlank() || !detail.meta.poster.isNullOrBlank())) {
+                    TankStorage.updateWatchProgressMeta(
+                        context,
+                        item.contentId,
+                        detail.meta.name,
+                        detail.meta.poster
+                    )
+                    true
+                } else false
+            }
+        }.awaitAll()
+        results.any { it }
+    }
+
+    // --- Official v1.3 Non-Destructive Write RPCs ---
+
     fun pushWatchProgressAsync(context: Context, progress: WatchProgress) {
         val appCtx = context.applicationContext
         if (!TankStorage.getSettings(appCtx).cloudPushEnabled) return
@@ -260,18 +333,19 @@ object NuvioCloudSync {
                     .put("content_id", progress.contentId)
                     .put("content_type", progress.type)
                     .put("video_id", progress.videoId)
-                    .put("season", progress.season)
-                    .put("episode", progress.episode)
-                    .put("position", progress.positionMs / 1000L)
-                    .put("duration", progress.durationMs / 1000L)
-                    .put("position_ms", progress.positionMs)
-                    .put("duration_ms", progress.durationMs)
-                    .put("name", progress.name)
-                    .put("poster", progress.poster ?: "")
+                    .put("position", progress.positionMs)
+                    .put("duration", progress.durationMs)
+                    .put("last_watched", progress.updatedAt.takeIf { it > 0L } ?: System.currentTimeMillis())
+                if (progress.type == "series" && progress.season > 0 && progress.episode > 0) {
+                    entry.put("season", progress.season)
+                    entry.put("episode", progress.episode)
+                }
+
                 val body = JSONObject()
                     .put("p_profile_id", session.activeProfileIndex)
                     .put("p_entries", JSONArray().put(entry))
-                var res = postRpc(session.accessToken, "sync_push_watch_progress", body)
+
+                val res = postRpc(session.accessToken, "sync_push_watch_progress", body)
                 if (res.first == 401) {
                     val refreshed = refreshTokenIfNeeded(appCtx, session) ?: return@runCatching
                     postRpc(refreshed.accessToken, "sync_push_watch_progress", body)
@@ -283,25 +357,61 @@ object NuvioCloudSync {
         }
     }
 
+    fun deleteWatchProgressAsync(context: Context, progressKey: String) {
+        val appCtx = context.applicationContext
+        if (!TankStorage.getSettings(appCtx).cloudPushEnabled) return
+        val session = TankStorage.getAccountSession(appCtx) ?: return
+        if (progressKey.isBlank()) return
+
+        Thread({
+            runCatching {
+                val body = JSONObject()
+                    .put("p_progress_key", progressKey)
+                    .put("p_profile_id", session.activeProfileIndex)
+                val res = postRpc(session.accessToken, "sync_delete_watch_progress", body)
+                if (res.first == 401) {
+                    val refreshed = refreshTokenIfNeeded(appCtx, session) ?: return@runCatching
+                    postRpc(refreshed.accessToken, "sync_delete_watch_progress", body)
+                }
+            }
+        }, "nuvio-del-progress").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
     fun pushLibraryItemAsync(context: Context, entry: LibraryEntry, added: Boolean) {
         val appCtx = context.applicationContext
         if (!TankStorage.getSettings(appCtx).cloudPushEnabled) return
         val session = TankStorage.getAccountSession(appCtx) ?: return
+        val clientId = TankStorage.getOriginClientId(appCtx)
 
         Thread({
             runCatching {
-                val itemObj = JSONObject()
-                    .put("content_id", entry.id)
-                    .put("content_type", entry.type)
-                    .put("name", entry.name)
-                    .put("poster", entry.poster ?: "")
-                    .put("release_info", entry.releaseInfo)
-                val rpc = if (added) "sync_add_library_item" else "sync_remove_library_item"
-                val body = JSONObject()
-                    .put("p_profile_id", session.activeProfileIndex)
-                    .put("p_content_id", entry.id)
-                    .put("p_content_type", entry.type)
-                    .put("p_item", itemObj)
+                val rpc = if (added) "sync_push_library_items" else "sync_delete_library_items"
+                val body = if (added) {
+                    val itemObj = JSONObject()
+                        .put("content_id", entry.id)
+                        .put("content_type", entry.type)
+                        .put("name", entry.name)
+                        .put("poster", entry.poster ?: "")
+                        .put("poster_shape", "POSTER")
+                        .put("release_info", entry.releaseInfo)
+                        .put("added_at", System.currentTimeMillis())
+                    JSONObject()
+                        .put("p_profile_id", session.activeProfileIndex)
+                        .put("p_origin_client_id", clientId)
+                        .put("p_items", JSONArray().put(itemObj))
+                } else {
+                    val keyObj = JSONObject()
+                        .put("content_id", entry.id)
+                        .put("content_type", entry.type)
+                    JSONObject()
+                        .put("p_profile_id", session.activeProfileIndex)
+                        .put("p_origin_client_id", clientId)
+                        .put("p_keys", JSONArray().put(keyObj))
+                }
+
                 val res = postRpc(session.accessToken, rpc, body)
                 if (res.first == 401) {
                     val refreshed = refreshTokenIfNeeded(appCtx, session) ?: return@runCatching

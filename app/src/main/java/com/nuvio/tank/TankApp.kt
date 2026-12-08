@@ -7,6 +7,7 @@ import coil.Coil
 class TankApp : MultiDexApplication() {
     override fun onCreate() {
         super.onCreate()
+        ThemeColors.applyAccent(TankStorage.getSettings(this).accentColor)
         NetworkClient.configure(this)
         NetworkClient.warmupAsync()
     }
