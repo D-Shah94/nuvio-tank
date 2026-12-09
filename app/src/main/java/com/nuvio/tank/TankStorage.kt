@@ -609,14 +609,22 @@ object TankStorage {
     }
 
     fun getYouTubeOAuthCreds(context: Context): YouTubeOAuthCreds? {
-        val raw = prefs(context).getString(KEY_YT_OAUTH_CREDS, null) ?: return null
-        return runCatching {
-            val o = JSONObject(raw)
-            YouTubeOAuthCreds(
-                clientId = o.optString("clientId", "").trim(),
-                clientSecret = o.optString("clientSecret", "").trim()
-            ).takeIf { it.isValid }
-        }.getOrNull()
+        val raw = prefs(context).getString(KEY_YT_OAUTH_CREDS, null)
+        val saved = if (!raw.isNullOrBlank()) {
+            runCatching {
+                val o = JSONObject(raw)
+                YouTubeOAuthCreds(
+                    clientId = o.optString("clientId", "").trim(),
+                    clientSecret = o.optString("clientSecret", "").trim()
+                ).takeIf { it.isValid }
+            }.getOrNull()
+        } else null
+        if (saved != null) return saved
+
+        return YouTubeOAuthCreds(
+            clientId = BuildConfig.YT_OAUTH_CLIENT_ID.trim(),
+            clientSecret = BuildConfig.YT_OAUTH_CLIENT_SECRET.trim()
+        ).takeIf { it.isValid }
     }
 
     fun setYouTubeOAuthCreds(context: Context, creds: YouTubeOAuthCreds?) {

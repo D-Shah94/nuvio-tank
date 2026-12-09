@@ -13,14 +13,38 @@ android {
     namespace = "com.nuvio.tank"
     compileSdk = 35
 
+    buildFeatures {
+        buildConfig = true
+    }
+
+    val persistentDebugKeystore = file("debug.keystore")
+    if (persistentDebugKeystore.exists()) {
+        signingConfigs {
+            getByName("debug") {
+                storeFile = persistentDebugKeystore
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
+        }
+    }
+
     defaultConfig {
+
         applicationId = "com.nuvio.tank"
         minSdk = 21          // Fire OS 5.2.9.5 = Android 5.1 (API 22)
         targetSdk = 34
         versionCode = 8
         versionName = "0.7.5"
         multiDexEnabled = true
+
+
+        val ytClientId = (System.getenv("YT_OAUTH_CLIENT_ID") ?: "").replace("\"", "\\\"")
+        val ytClientSecret = (System.getenv("YT_OAUTH_CLIENT_SECRET") ?: "").replace("\"", "\\\"")
+        buildConfigField("String", "YT_OAUTH_CLIENT_ID", "\"$ytClientId\"")
+        buildConfigField("String", "YT_OAUTH_CLIENT_SECRET", "\"$ytClientSecret\"")
     }
+}
 
     // Outputs a compact 32-bit armeabi-v7a APK specifically for Fire TV Stick (LY73PR)
     // plus a 64-bit arm64-v8a APK for modern Android phones

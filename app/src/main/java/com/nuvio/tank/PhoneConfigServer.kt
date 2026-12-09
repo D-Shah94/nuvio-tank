@@ -643,8 +643,8 @@ class PhoneConfigServer(
               </div>
               <form method="post" style="margin-bottom:8px">
                 <input type="hidden" name="action" value="save_yt_oauth"/>
-                <input type="text" name="yt_client_id" value="${escapeHtml(ytCreds?.clientId ?: "")}" placeholder="Google TV OAuth Client ID (...apps.googleusercontent.com)" style="margin-bottom:8px"/>
-                <input type="password" name="yt_client_secret" value="${escapeHtml(ytCreds?.clientSecret ?: "")}" placeholder="Google TV OAuth Client Secret"/>
+                <input type="text" name="yt_client_id" value="" placeholder="Optional override: Google TV OAuth Client ID (leave blank to use built-in)" style="margin-bottom:8px"/>
+                <input type="password" name="yt_client_secret" value="" placeholder="Optional override: Google TV OAuth Client Secret"/>
                 <div style="margin-top:8px;display:flex;gap:8px">
                   <button type="submit">Save OAuth Keys</button>
                 </div>
