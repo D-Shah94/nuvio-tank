@@ -53,11 +53,14 @@ import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import okhttp3.Protocol
+import java.util.concurrent.TimeUnit
 import kotlin.math.pow
 
 @OptIn(UnstableApi::class)
@@ -88,6 +91,7 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
     private lateinit var topAudioBtn: Button
     private lateinit var topStreamsBtn: Button
     private lateinit var topChannelsBtn: Button
+    private lateinit var topInfoBtn: Button
     private lateinit var topMenuBtn: Button
 
     private lateinit var bottomSeekBar: LinearLayout
@@ -155,6 +159,12 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
     private var preMuteVolume = 100
     private var currentSpeed = 1.0f
     private var showStats = false
+    private var activeVideoDecoderName = ""
+    private var activeAudioDecoderName = ""
+    private var streamInfoShownForCurrent = false
+    private var infoBannerHideJob: Job? = null
+    private var channelMenuGroup = "All Channels"
+    private var channelMenuPage = 0
     private var interactiveHudOpen = false
     private var seekBarVisible = false
     private var quickMenuOpen = false
@@ -431,12 +441,14 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
         topAudioBtn = makeTopPill("Audio") { openQuickMenu(MenuPage.AUDIO) }
         topStreamsBtn = makeTopPill("Streams") { openQuickMenu(MenuPage.STREAMS) }
         topChannelsBtn = makeTopPill("Channels") { openQuickMenu(MenuPage.CHANNELS) }
+        topInfoBtn = makeTopPill("Info") { toggleStreamInfoOverlay() }
         topMenuBtn = makeTopPill("Menu ☰") { openQuickMenu(MenuPage.ROOT) }
 
         topOverlayBar.addView(topSubsBtn)
         topOverlayBar.addView(topAudioBtn)
         topOverlayBar.addView(topStreamsBtn)
         topOverlayBar.addView(topChannelsBtn)
+        topOverlayBar.addView(topInfoBtn)
         topOverlayBar.addView(topMenuBtn)
         root.addView(topOverlayBar)
 
@@ -714,11 +726,12 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
             focused === topAudioBtn ||
             focused === topStreamsBtn ||
             focused === topChannelsBtn ||
+            focused === topInfoBtn ||
             focused === topMenuBtn
     }
 
     private fun focusFirstVisibleTopPill() {
-        listOf(topSubsBtn, topAudioBtn, topStreamsBtn, topChannelsBtn, topMenuBtn)
+        listOf(topSubsBtn, topAudioBtn, topStreamsBtn, topChannelsBtn, topInfoBtn, topMenuBtn)
             .firstOrNull { it.visibility == View.VISIBLE }
             ?.requestFocus()
     }
@@ -746,8 +759,22 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
         playStateLabel.text = "$stateWord  •  Vol $appVolumePercent%$sleepTag"
 
         if (isLiveTv) {
-            timeLabel.text = if (liveChannels.size > 1) "CH ${currentLiveChannelIdx + 1}/${liveChannels.size} • LIVE" else "LIVE"
-            seekTrack.visibility = View.GONE
+            val ch = liveChannels.getOrNull(currentLiveChannelIdx)
+            val nowProg = ch?.let { LiveTvEngine.getNowNext(it).now }
+            if (nowProg != null) {
+                timeLabel.text = "CH ${currentLiveChannelIdx + 1}/${liveChannels.size} • ${nowProg.timeWindow()}"
+                seekTrack.visibility = View.VISIBLE
+                val trackW = seekTrack.width
+                if (trackW > 0) {
+                    val pct = nowProg.progressPercent()
+                    val progW = (trackW * pct / 100).coerceIn(0, trackW)
+                    seekProgressFill.layoutParams = FrameLayout.LayoutParams(progW, ViewGroup.LayoutParams.MATCH_PARENT)
+                    seekBufferFill.layoutParams = FrameLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT)
+                }
+            } else {
+                timeLabel.text = if (liveChannels.size > 1) "CH ${currentLiveChannelIdx + 1}/${liveChannels.size} • LIVE" else "LIVE"
+                seekTrack.visibility = View.GONE
+            }
             return
         }
 
@@ -839,10 +866,22 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
         syncEarSawMs = -1L
         durationGuardChecked = false
         savedLastStreamForCurrent = false
+        activeVideoDecoderName = ""
+        activeAudioDecoderName = ""
+        streamInfoShownForCurrent = false
+        infoBannerHideJob?.cancel()
+        if (!showStats) statsOverlay.visibility = View.GONE
 
         releasePlayerOnly()
 
-        val okHttpFactory = OkHttpDataSource.Factory(NetworkClient.httpClient).apply {
+        // Dedicated HTTP/1.1 streaming client avoids Android 5.1 Conscrypt HTTP/2 flow-control stalls on Debrid CDNs
+        val streamHttpClient = NetworkClient.httpClient.newBuilder()
+            .protocols(listOf(Protocol.HTTP_1_1))
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+        val okHttpFactory = OkHttpDataSource.Factory(streamHttpClient).apply {
             if (stream.headers.isNotEmpty()) setDefaultRequestProperties(stream.headers)
         }
         val dataSourceFactory = DefaultDataSource.Factory(this, okHttpFactory)
@@ -902,8 +941,9 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
         }
 
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(15_000, 30_000, 1_500, 3_000)
-            .setTargetBufferBytes(16 * 1024 * 1024)
+            .setBufferDurationsMs(20_000, 45_000, 1_500, 4_000)
+            .setTargetBufferBytes(24 * 1024 * 1024)
+            .setBackBuffer(5_000, false)
             .setPrioritizeTimeOverSizeThresholds(false)
             .build()
 
@@ -924,6 +964,26 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
             ) {
                 activeAudioSessionId = audioSessionId
                 syncAudioEffects()
+            }
+
+            override fun onVideoDecoderInitialized(
+                eventTime: AnalyticsListener.EventTime,
+                decoderName: String,
+                initializedTimestampMs: Long,
+                initializationDurationMs: Long
+            ) {
+                activeVideoDecoderName = decoderName
+                if (showStats || statsOverlay.visibility == View.VISIBLE) updateStatsOverlay(force = true)
+            }
+
+            override fun onAudioDecoderInitialized(
+                eventTime: AnalyticsListener.EventTime,
+                decoderName: String,
+                initializedTimestampMs: Long,
+                initializationDurationMs: Long
+            ) {
+                activeAudioDecoderName = decoderName
+                if (showStats || statsOverlay.visibility == View.VISIBLE) updateStatsOverlay(force = true)
             }
 
             override fun onDroppedVideoFrames(
@@ -1048,7 +1108,12 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
                             )
                         }
                     }
-                    if (showStats) updateStatsOverlay()
+                    if (showStats) {
+                        updateStatsOverlay(force = true)
+                    } else if (!streamInfoShownForCurrent && TankStorage.getSettings(this@PlayerActivity).showStreamInfoOnStart) {
+                        streamInfoShownForCurrent = true
+                        showTransientStreamInfoBanner()
+                    }
                 } else if (state == Player.STATE_ENDED) {
                     saveProgressNow(pushToCloud = true)
                     if (sleepAtEndOfTitle) {
@@ -1651,14 +1716,39 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
     // Scroll & Focus-Preserving Direct-Picker Quick Menu
     // =========================================================================
 
-        private fun openQuickMenu(page: MenuPage = MenuPage.ROOT) {
+    private fun openQuickMenu(page: MenuPage = MenuPage.ROOT) {
         quickMenuOpen = true
         openedDirectlyToSubpage = (page != MenuPage.ROOT)
+        if (page == MenuPage.CHANNELS) syncChannelMenuToCurrent()
         hideAllHud()
         skipSegmentBanner.visibility = View.GONE
         nextEpBanner.visibility = View.GONE
         quickMenuDrawer.visibility = View.VISIBLE
         renderMenuPage(page, preserveFocusKey = null)
+    }
+
+    private fun syncChannelMenuToCurrent() {
+        val curCh = liveChannels.getOrNull(currentLiveChannelIdx)
+        channelMenuGroup = curCh?.group?.takeIf { it.isNotBlank() } ?: "All Channels"
+        val entries = getFilteredChannelMenuEntries()
+        val pos = entries.indexOfFirst { it.first == currentLiveChannelIdx }.coerceAtLeast(0)
+        channelMenuPage = pos / 50
+    }
+
+    private fun getFilteredChannelMenuEntries(): List<Pair<Int, LiveChannel>> {
+        return when (channelMenuGroup) {
+            "All Channels" -> liveChannels.mapIndexed { idx, ch -> idx to ch }
+            "⭐ Favorites" -> {
+                val favs = TankStorage.getFavoriteChannels(this)
+                liveChannels.mapIndexedNotNull { idx, ch -> if (ch.channelKey in favs) idx to ch else null }
+            }
+            "🕘 Recent" -> {
+                val recents = TankStorage.getRecentChannels(this)
+                val byKey = liveChannels.mapIndexed { idx, ch -> ch.channelKey to (idx to ch) }.toMap()
+                recents.mapNotNull { byKey[it] }
+            }
+            else -> liveChannels.mapIndexedNotNull { idx, ch -> if (ch.group == channelMenuGroup) idx to ch else null }
+        }
     }
 
     private fun closeQuickMenu() {
@@ -1773,6 +1863,7 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
                 }
                 if (isLiveTv && liveChannels.size > 1) {
                     addBtn("root_channels", "Switch Channel  (${currentLiveChannelIdx + 1}/${liveChannels.size})  ▸") {
+                        syncChannelMenuToCurrent()
                         renderMenuPage(MenuPage.CHANNELS)
                     }
                 }
@@ -2201,16 +2292,67 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
             }
 
             MenuPage.CHANNELS -> {
-                addHeader("Live Channels (${liveChannels.size})")
+                val entries = getFilteredChannelMenuEntries()
+                val pageSize = 50
+                val totalPages = ((entries.size + pageSize - 1) / pageSize).coerceAtLeast(1)
+                val safePage = channelMenuPage.coerceIn(0, totalPages - 1)
+                channelMenuPage = safePage
+                val startIdx = safePage * pageSize
+                val pageItems = entries.drop(startIdx).take(pageSize)
+
+                addHeader("Channels (${entries.size}) • Pg ${safePage + 1}/$totalPages")
                 addBtn("back", "← Back") { renderMenuPage(MenuPage.ROOT) }
-                liveChannels.take(80).forEachIndexed { idx, ch ->
-                    val active = idx == currentLiveChannelIdx
+                addBtn("ch_group", "Group: ${channelMenuGroup.take(26)}  ▾") {
+                    val favs = TankStorage.getFavoriteChannels(this)
+                    val recents = TankStorage.getRecentChannels(this)
+                    val groups = buildList {
+                        if (favs.isNotEmpty()) add("⭐ Favorites")
+                        if (recents.isNotEmpty()) add("🕘 Recent")
+                        add("All Channels")
+                        addAll(liveChannels.map { it.group }.distinct().sorted())
+                    }
+                    val curIdx = groups.indexOf(channelMenuGroup).coerceAtLeast(0)
+                    UiHelpers.showTvPickerDialog(
+                        this,
+                        "Select Channel Group (${groups.size})",
+                        groups,
+                        curIdx,
+                        null
+                    ) { picked ->
+                        channelMenuGroup = groups[picked]
+                        channelMenuPage = 0
+                        renderMenuPage(MenuPage.CHANNELS, preserveFocusKey = "ch_group")
+                    }
+                }
+
+                if (safePage > 0) {
+                    addBtn("ch_prev_pg", "◀ Previous $pageSize Channels") {
+                        channelMenuPage = safePage - 1
+                        renderMenuPage(MenuPage.CHANNELS)
+                    }
+                }
+                if (safePage + 1 < totalPages) {
+                    addBtn("ch_next_pg", "Next $pageSize Channels ▶") {
+                        channelMenuPage = safePage + 1
+                        renderMenuPage(MenuPage.CHANNELS)
+                    }
+                }
+
+                pageItems.forEach { (realIdx, ch) ->
+                    val active = realIdx == currentLiveChannelIdx
                     val nowTitle = LiveTvEngine.getNowNext(ch).now?.title
                     val baseLabel = if (!nowTitle.isNullOrBlank()) "${ch.name}  —  $nowTitle" else ch.name
                     val label = if (active) "✓ $baseLabel" else baseLabel
-                    addBtn("ch_$idx", label.take(62), highlight = active, preferFocus = active) {
+                    addBtn("ch_$realIdx", label.take(62), highlight = active, preferFocus = active) {
                         closeQuickMenu()
-                        switchLiveChannel(idx)
+                        switchLiveChannel(realIdx)
+                    }
+                }
+
+                if (safePage + 1 < totalPages) {
+                    addBtn("ch_next_pg_bottom", "Next $pageSize Channels (Page ${safePage + 2}/$totalPages) ▶") {
+                        channelMenuPage = safePage + 1
+                        renderMenuPage(MenuPage.CHANNELS)
                     }
                 }
             }
@@ -2491,10 +2633,12 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
     private fun startProgressTicker() {
         progressTickJob?.cancel()
         progressTickJob = scope.launch {
+            var tick = 0
             while (true) {
                 delay(5_000)
+                tick++
                 if (!isLiveTv && contentType != "youtube") {
-                    saveProgressNow(pushToCloud = false)
+                    if (tick % 2 == 0) saveProgressNow(pushToCloud = false)
                     checkNextEpisodePrompt()
                 }
                 if (showStats) updateStatsOverlay()
@@ -2502,17 +2646,53 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
         }
     }
 
-    private fun updateStatsOverlay() {
-        if (!showStats) return
+    private fun toggleStreamInfoOverlay() {
+        infoBannerHideJob?.cancel()
+        showStats = !showStats
+        statsOverlay.visibility = if (showStats) View.VISIBLE else View.GONE
+        if (showStats) updateStatsOverlay(force = true)
+        hideAllHud()
+    }
+
+    private fun showTransientStreamInfoBanner() {
+        updateStatsOverlay(force = true)
+        statsOverlay.visibility = View.VISIBLE
+        infoBannerHideJob?.cancel()
+        infoBannerHideJob = scope.launch {
+            delay(4500L)
+            if (!showStats) statsOverlay.visibility = View.GONE
+        }
+    }
+
+    private fun updateStatsOverlay(force: Boolean = false) {
+        if (!showStats && !force) return
         val exo = player ?: return
         val vf = exo.videoFormat
         val af = exo.audioFormat
+
+        val resTier = when {
+            vf == null -> ""
+            vf.height >= 2000 || vf.width >= 3500 -> "[4K UHD] "
+            vf.height >= 1000 -> "[1080p] "
+            vf.height >= 700 -> "[720p] "
+            vf.height > 0 -> "[SD] "
+            else -> ""
+        }
+        val fpsStr = if (vf != null && vf.frameRate > 0f) " @ ${String.format("%.1f", vf.frameRate)}fps" else ""
+        val vCodec = vf?.sampleMimeType?.substringAfter("/")?.uppercase() ?: "N/A"
+        val vDecShort = activeVideoDecoderName.substringAfterLast(".").take(22)
+        val vDecTag = if (vDecShort.isNotBlank()) " • Dec: $vDecShort" else ""
         val vInfo = if (vf != null) {
-            "${vf.width}x${vf.height} @ ${String.format("%.1f", vf.frameRate)}fps (${vf.sampleMimeType?.substringAfter("/")})"
+            "$resTier${vf.width}x${vf.height}$fpsStr ($vCodec)$vDecTag"
         } else "Video: N/A"
+
+        val aCodec = af?.sampleMimeType?.substringAfter("/")?.uppercase() ?: "N/A"
+        val aDecShort = activeAudioDecoderName.substringAfterLast(".").take(18)
+        val aDecTag = if (aDecShort.isNotBlank()) " ($aDecShort)" else ""
         val aInfo = if (af != null) {
-            "${af.channelCount}ch ${af.sampleRate}Hz (${af.sampleMimeType?.substringAfter("/")}) [${UiHelpers.languageDisplayName(af.language)}]"
+            "${af.channelCount}ch ${af.sampleRate}Hz $aCodec$aDecTag [${UiHelpers.languageDisplayName(af.language)}]"
         } else "Audio: N/A"
+
         val bufSec = ((exo.bufferedPosition - exo.currentPosition).coerceAtLeast(0)) / 1000
         val dropped = exo.videoDecoderCounters?.droppedBufferCount ?: 0
         val estBps = bandwidthMeter?.bitrateEstimate ?: 0L
@@ -2520,8 +2700,12 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
         val tempStr = readSocTempString()
         val s = TankStorage.getSettings(this)
         val nightTag = if (s.nightMode) "ON" else "OFF"
-        val decTag = if (s.preferFfmpegAudio) "FFmpeg" else "Sys"
-        statsOverlay.text = "Stream ${currentStreamIdx + 1}/${streams.size} ($decTag) • Net: $bwMbps\n$vInfo • Drops: $dropped\n$aInfo\nBuffer: ${bufSec}s • Vol: $appVolumePercent% • Night: $nightTag$tempStr"
+        val header = if (isLiveTv) {
+            "LIVE CH ${currentLiveChannelIdx + 1}/${liveChannels.size} • Net: $bwMbps"
+        } else {
+            "Stream ${currentStreamIdx + 1}/${streams.size} • Net: $bwMbps"
+        }
+        statsOverlay.text = "$header\n$vInfo • Drops: $dropped\n$aInfo\nBuffer: ${bufSec}s • Vol: $appVolumePercent% • Night: $nightTag$tempStr"
     }
 
     private fun readSocTempString(): String {
@@ -2605,7 +2789,10 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
                 positionMs = pos,
                 durationMs = dur
             )
-            TankStorage.saveWatchProgress(this, progress)
+            val appCtx = applicationContext
+            scope.launch(Dispatchers.IO) {
+                TankStorage.saveWatchProgress(appCtx, progress)
+            }
             if (pushToCloud) {
                 val movedEnough = videoId != lastCloudPushedVideoId ||
                     kotlin.math.abs(pos - lastCloudPushedPosMs) >= 10_000L ||
@@ -2652,6 +2839,7 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
         skipCheckJob?.cancel()
         volumeHideJob?.cancel()
         hudHideJob?.cancel()
+        infoBannerHideJob?.cancel()
         seekRefreshJob?.cancel()
         subtitleShiftDebounceJob?.cancel()
         releasePlayerOnly()

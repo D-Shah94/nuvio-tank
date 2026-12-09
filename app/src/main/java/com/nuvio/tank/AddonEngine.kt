@@ -571,7 +571,7 @@ object AddonEngine {
         val isCamOrTs = Regex("\\b(cam|hdcam|ts|hdts|telesync|telecine|tc|workprint|r5|scr|dvdscr)\\b")
             .containsMatchIn(lower)
         val isVettedGroup = Regex(
-            "(?:[-\\.\\s\\[])(ntb|flux|ntg|cmrg|framestor|don|ctrlhd|d-z0n3|playbd|playweb|sbr|hifi|tayto|smurf|successfulcrab|peculate|monkee|kitsune|subsplease|erai-raws|judas|ember|asw|yameii|mtbb|goodjobmedia)(?:[\\]\\s\\.]|$)"
+            "(?:[-\\.\\s\\[])(ntb|flux|ntg|cmrg|framestor|don|ctrlhd|d-z0n3|playbd|playweb|sbr|hifi|tayto|smurf|successfulcrab|peculate|monkee|kitsune|subsplease|erai-raws|mtbb|goodjobmedia)(?:[\\]\\s\\.]|$)"
         ).containsMatchIn(lower)
         val isCleanSource = Regex("\\b(web[-\\.]?dl|bluray|blu-ray|bdrip|webrip)\\b").containsMatchIn(lower)
 

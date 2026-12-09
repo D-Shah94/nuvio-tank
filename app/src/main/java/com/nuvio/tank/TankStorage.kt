@@ -95,6 +95,21 @@ data class NuvioAccountSession(
     val profiles: List<NuvioProfile> = listOf(NuvioProfile(1, "Main", false))
 )
 
+data class YouTubeOAuthCreds(
+    val clientId: String,
+    val clientSecret: String
+) {
+    val isValid: Boolean
+        get() = clientId.trim().isNotBlank() && clientSecret.trim().isNotBlank()
+}
+
+data class YouTubeAuthSession(
+    val accessToken: String,
+    val refreshToken: String,
+    val expiresAtMs: Long,
+    val accountLabel: String = "Signed In"
+)
+
 data class TankSettings(
     val useExternalPlayer: Boolean = false,
     val hardwareAwareSort: Boolean = true,
@@ -124,7 +139,8 @@ data class TankSettings(
     val showPopularMoviesOnHome: Boolean = true,
     val showPopularSeriesOnHome: Boolean = true,
     val showAddonCatalogsOnHome: Boolean = true,
-    val showLiveTvTab: Boolean = true
+    val showLiveTvTab: Boolean = true,
+    val showStreamInfoOnStart: Boolean = true
 )
 
 object TankStorage {
@@ -139,6 +155,8 @@ object TankStorage {
     private const val KEY_LIVE_FAVS = "iptv_favorite_keys"
     private const val KEY_LIVE_RECENTS = "iptv_recent_keys"
     private const val KEY_YT_HISTORY = "youtube_history_json"
+    private const val KEY_YT_OAUTH_CREDS = "youtube_oauth_creds_json"
+    private const val KEY_YT_AUTH_SESSION = "youtube_auth_session_json"
     private const val KEY_LAST_STREAMS = "last_working_streams_v1"
     private const val KEY_SEARCH_HISTORY = "search_history_v1"
     private const val KEY_CLIENT_ID = "origin_client_id"
@@ -590,6 +608,57 @@ object TankStorage {
         prefs(context).edit().putString(KEY_YT_HISTORY, arr.toString()).apply()
     }
 
+    fun getYouTubeOAuthCreds(context: Context): YouTubeOAuthCreds? {
+        val raw = prefs(context).getString(KEY_YT_OAUTH_CREDS, null) ?: return null
+        return runCatching {
+            val o = JSONObject(raw)
+            YouTubeOAuthCreds(
+                clientId = o.optString("clientId", "").trim(),
+                clientSecret = o.optString("clientSecret", "").trim()
+            ).takeIf { it.isValid }
+        }.getOrNull()
+    }
+
+    fun setYouTubeOAuthCreds(context: Context, creds: YouTubeOAuthCreds?) {
+        if (creds == null || !creds.isValid) {
+            prefs(context).edit().remove(KEY_YT_OAUTH_CREDS).apply()
+            return
+        }
+        val obj = JSONObject()
+            .put("clientId", creds.clientId.trim())
+            .put("clientSecret", creds.clientSecret.trim())
+        prefs(context).edit().putString(KEY_YT_OAUTH_CREDS, obj.toString()).apply()
+    }
+
+    fun getYouTubeAuthSession(context: Context): YouTubeAuthSession? {
+        val raw = prefs(context).getString(KEY_YT_AUTH_SESSION, null) ?: return null
+        return runCatching {
+            val o = JSONObject(raw)
+            val refresh = o.optString("refresh", "")
+            val access = o.optString("access", "")
+            if (refresh.isBlank() && access.isBlank()) return@runCatching null
+            YouTubeAuthSession(
+                accessToken = access,
+                refreshToken = refresh,
+                expiresAtMs = o.optLong("expiresAt", 0L),
+                accountLabel = o.optString("label", "Signed In")
+            )
+        }.getOrNull()
+    }
+
+    fun saveYouTubeAuthSession(context: Context, session: YouTubeAuthSession?) {
+        if (session == null) {
+            prefs(context).edit().remove(KEY_YT_AUTH_SESSION).apply()
+            return
+        }
+        val obj = JSONObject()
+            .put("access", session.accessToken)
+            .put("refresh", session.refreshToken)
+            .put("expiresAt", session.expiresAtMs)
+            .put("label", session.accountLabel)
+        prefs(context).edit().putString(KEY_YT_AUTH_SESSION, obj.toString()).apply()
+    }
+
     // --- Nuvio Account Session ---
 
     fun getAccountSession(context: Context): NuvioAccountSession? {
@@ -891,7 +960,8 @@ object TankStorage {
             showPopularMoviesOnHome = p.getBoolean("set_home_movies", true),
             showPopularSeriesOnHome = p.getBoolean("set_home_series", true),
             showAddonCatalogsOnHome = p.getBoolean("set_home_addon_cats", true),
-            showLiveTvTab = p.getBoolean("set_show_livetv", true)
+            showLiveTvTab = p.getBoolean("set_show_livetv", true),
+            showStreamInfoOnStart = p.getBoolean("set_stream_info_banner", true)
         )
     }
 
@@ -926,6 +996,9 @@ object TankStorage {
             .putBoolean("set_home_movies", next.showPopularMoviesOnHome)
             .putBoolean("set_home_series", next.showPopularSeriesOnHome)
             .putBoolean("set_home_addon_cats", next.showAddonCatalogsOnHome)
+            .putBoolean("set_show_livetv", next.showLiveTvTab)
+            .putBoolean("set_stream_info_banner", next.showStreamInfoOnStart)
+            .apply()            .putBoolean("set_home_addon_cats", next.showAddonCatalogsOnHome)
             .putBoolean("set_show_livetv", next.showLiveTvTab)
             .apply()
         return next
@@ -986,6 +1059,7 @@ object TankStorage {
                 .put("showPopularSeriesOnHome", s.showPopularSeriesOnHome)
                 .put("showAddonCatalogsOnHome", s.showAddonCatalogsOnHome)
                 .put("showLiveTvTab", s.showLiveTvTab)
+                .put("showStreamInfoOnStart", s.showStreamInfoOnStart)
         )
         val plain = root.toString(2)
         return if (pin.isNotBlank()) encryptWithPin(plain, pin) else plain
@@ -1050,7 +1124,8 @@ object TankStorage {
                         showPopularMoviesOnHome = s.optBoolean("showPopularMoviesOnHome", cur.showPopularMoviesOnHome),
                         showPopularSeriesOnHome = s.optBoolean("showPopularSeriesOnHome", cur.showPopularSeriesOnHome),
                         showAddonCatalogsOnHome = s.optBoolean("showAddonCatalogsOnHome", cur.showAddonCatalogsOnHome),
-                        showLiveTvTab = s.optBoolean("showLiveTvTab", cur.showLiveTvTab)
+                        showLiveTvTab = s.optBoolean("showLiveTvTab", cur.showLiveTvTab),
+                        showStreamInfoOnStart = s.optBoolean("showStreamInfoOnStart", cur.showStreamInfoOnStart)
                     )
                 }
                 ThemeColors.applyAccent(updated.accentColor)

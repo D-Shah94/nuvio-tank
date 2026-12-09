@@ -1,6 +1,8 @@
 package com.nuvio.tank
 
 import android.content.Context
+import android.os.Build
+import android.util.Base64
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -11,11 +13,28 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.security.SecureRandom
 
 data class SyncResult(
     val success: Boolean,
     val summary: String
 )
+
+data class NuvioQrLoginStart(
+    val deviceCode: String,
+    val userCode: String,
+    val qrUrl: String,
+    val verificationUri: String,
+    val deviceNonce: String,
+    val pollIntervalSec: Int = 3,
+    val error: String? = null
+)
+
+sealed class NuvioQrPollResult {
+    data class Pending(val nextIntervalSec: Int? = null) : NuvioQrPollResult()
+    object Approved : NuvioQrPollResult()
+    data class Terminal(val reason: String) : NuvioQrPollResult()
+}
 
 object NuvioCloudSync {
     private const val BASE_URL = "https://api.nuvio.tv"
@@ -422,6 +441,185 @@ object NuvioCloudSync {
             isDaemon = true
             start()
         }
+    }
+
+    // --- Official 1-Tap nuvio.tv QR Device Login ---
+
+    private fun generateDeviceNonce(): String {
+        val bytes = ByteArray(24)
+        SecureRandom().nextBytes(bytes)
+        return Base64.encodeToString(bytes, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+    }
+
+    suspend fun startQrLogin(): NuvioQrLoginStart = withContext(Dispatchers.IO) {
+        val nonce = generateDeviceNonce()
+        val deviceName = Build.MODEL.orEmpty().ifBlank { "Fire TV Stick" }
+
+        // 1. Try v2 start_device_login_session (with standard nuvio.tv redirect URLs)
+        for (redirectBase in listOf("https://nuvio.tv/link", "https://nuvio.tv/device", "https://nuvio.tv/tv-login")) {
+            val params = JSONObject()
+                .put("p_device_nonce", nonce)
+                .put("p_redirect_base_url", redirectBase)
+                .put("p_device_type", "tv")
+                .put("p_device_name", deviceName)
+            val (code, body) = postAnonJson("/rest/v1/rpc/start_device_login_session", params)
+            if (code in 200..299 && body.trimStart().startsWith("[")) {
+                val parsed = parseDeviceStartArray(body, nonce, redirectBase)
+                if (parsed != null) return@withContext parsed
+            }
+            val low = body.lowercase()
+            if (low.contains("could not find the function") && low.contains("start_device_login_session")) {
+                break
+            }
+            if (!low.contains("redirect")) {
+                break
+            }
+        }
+
+        // 2. Fallback to start_tv_login_session (with p_device_name, then legacy without p_device_name)
+        val legacyRedirect = "https://nuvio.tv/tv-login"
+        var legacyParams = JSONObject()
+            .put("p_device_nonce", nonce)
+            .put("p_redirect_base_url", legacyRedirect)
+            .put("p_device_name", deviceName)
+        var resp = postAnonJson("/rest/v1/rpc/start_tv_login_session", legacyParams)
+
+        if (resp.first !in 200..299 && resp.second.lowercase().contains("p_device_name")) {
+            legacyParams = JSONObject()
+                .put("p_device_nonce", nonce)
+                .put("p_redirect_base_url", legacyRedirect)
+            resp = postAnonJson("/rest/v1/rpc/start_tv_login_session", legacyParams)
+        }
+
+        if (resp.first in 200..299 && resp.second.trimStart().startsWith("[")) {
+            val parsed = parseDeviceStartArray(resp.second, nonce, legacyRedirect)
+            if (parsed != null) return@withContext parsed
+        }
+
+        val errMsg = runCatching {
+            val obj = JSONObject(resp.second)
+            obj.optString("message", obj.optString("error", "HTTP ${resp.first}"))
+        }.getOrDefault("HTTP ${resp.first}")
+        NuvioQrLoginStart("", "", "", "", nonce, error = "Could not start QR login: $errMsg")
+    }
+
+    private fun parseDeviceStartArray(
+        rawArray: String,
+        nonce: String,
+        fallbackUri: String
+    ): NuvioQrLoginStart? = runCatching {
+        val arr = JSONArray(rawArray)
+        if (arr.length() == 0) return@runCatching null
+        val o = arr.getJSONObject(0)
+        val deviceCode = o.optString("device_code").ifBlank { o.optString("code") }
+        val userCode = o.optString("user_code").ifBlank { deviceCode }
+        val qrUrl = o.optString("verification_uri_complete")
+            .ifBlank { o.optString("web_url") }
+            .ifBlank { "$fallbackUri?code=$userCode" }
+        val verifyUri = o.optString("verification_uri").ifBlank { fallbackUri }
+        val interval = o.optInt("poll_interval_seconds", o.optInt("poll_interval", 3)).coerceAtLeast(2)
+        if (deviceCode.isBlank()) return@runCatching null
+        NuvioQrLoginStart(
+            deviceCode = deviceCode,
+            userCode = userCode,
+            qrUrl = qrUrl,
+            verificationUri = verifyUri,
+            deviceNonce = nonce,
+            pollIntervalSec = interval
+        )
+    }.getOrNull()
+
+    suspend fun pollQrLogin(deviceCode: String, deviceNonce: String): NuvioQrPollResult =
+        withContext(Dispatchers.IO) {
+            val params = JSONObject()
+                .put("p_code", deviceCode)
+                .put("p_device_nonce", deviceNonce)
+            val (code, body) = postAnonJson("/rest/v1/rpc/poll_tv_login_session", params)
+            if (code !in 200..299 || !body.trimStart().startsWith("[")) {
+                return@withContext NuvioQrPollResult.Terminal("Poll error (HTTP $code)")
+            }
+            runCatching {
+                val arr = JSONArray(body)
+                if (arr.length() == 0) return@runCatching NuvioQrPollResult.Pending()
+                val o = arr.getJSONObject(0)
+                val status = o.optString("status", "pending").lowercase()
+                val interval = o.optInt("poll_interval_seconds", 0).takeIf { it >= 2 }
+                when (status) {
+                    "approved" -> NuvioQrPollResult.Approved
+                    "expired" -> NuvioQrPollResult.Terminal("QR code expired — generate a new one.")
+                    "used", "cancelled" -> NuvioQrPollResult.Terminal("QR session $status.")
+                    else -> NuvioQrPollResult.Pending(interval)
+                }
+            }.getOrDefault(NuvioQrPollResult.Pending())
+        }
+
+    suspend fun exchangeQrLogin(
+        context: Context,
+        deviceCode: String,
+        deviceNonce: String
+    ): SyncResult = withContext(Dispatchers.IO) {
+        val payload = JSONObject()
+            .put("code", deviceCode)
+            .put("device_nonce", deviceNonce)
+        val (httpCode, body) = postAnonJson("/functions/v1/tv-logins-exchange", payload)
+        if (httpCode !in 200..299) {
+            val err = runCatching {
+                val o = JSONObject(body)
+                o.optString("error_description", o.optString("error", o.optString("message", "HTTP $httpCode")))
+            }.getOrDefault("HTTP $httpCode")
+            return@withContext SyncResult(false, "QR exchange failed: $err")
+        }
+
+        runCatching {
+            val json = JSONObject(body)
+            val access = json.getString("access_token")
+            val refresh = json.optString("refresh_token", "")
+            var email = json.optJSONObject("user")?.optString("email").orEmpty()
+            if (email.isBlank()) {
+                email = fetchCurrentUserEmailSync(access).ifBlank { "nuvio-user" }
+            }
+            TankStorage.saveAccountSession(
+                context,
+                NuvioAccountSession(
+                    email = email,
+                    accessToken = access,
+                    refreshToken = refresh,
+                    activeProfileIndex = 1
+                )
+            )
+            syncAllSync(context)
+        }.getOrElse { e ->
+            SyncResult(false, "Sign-in parse error: ${e.message}")
+        }
+    }
+
+    private fun fetchCurrentUserEmailSync(accessToken: String): String = runCatching {
+        val req = Request.Builder()
+            .url("$BASE_URL/auth/v1/user")
+            .header("apikey", API_KEY)
+            .header("Authorization", "Bearer $accessToken")
+            .header("Accept", "application/json")
+            .get()
+            .build()
+        NetworkClient.httpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return@use ""
+            JSONObject(resp.body?.string().orEmpty()).optString("email", "")
+        }
+    }.getOrDefault("")
+
+    private fun postAnonJson(endpoint: String, bodyObj: JSONObject): Pair<Int, String> {
+        return runCatching {
+            val req = Request.Builder()
+                .url("$BASE_URL$endpoint")
+                .header("apikey", API_KEY)
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json")
+                .post(bodyObj.toString().toRequestBody(JSON_MEDIA))
+                .build()
+            NetworkClient.httpClient.newCall(req).execute().use { resp ->
+                resp.code to resp.body?.string().orEmpty()
+            }
+        }.getOrDefault(0 to "")
     }
 
     private fun postRpc(accessToken: String, rpcName: String, bodyObj: JSONObject?): Pair<Int, String> {

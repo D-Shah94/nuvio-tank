@@ -363,6 +363,28 @@ class PhoneConfigServer(
                             }
                         }
                     }
+                    "save_yt_oauth" -> {
+                        val cid = session.parameters["yt_client_id"]?.firstOrNull().orEmpty().trim()
+                        val csec = session.parameters["yt_client_secret"]?.firstOrNull().orEmpty().trim()
+                        if (cid.isBlank() && csec.isBlank()) {
+                            TankStorage.setYouTubeOAuthCreds(context, null)
+                            TankStorage.saveYouTubeAuthSession(context, null)
+                            statusMsg = "Cleared YouTube OAuth credentials & signed out"
+                            onConfigChanged()
+                        } else if (cid.isNotBlank() && csec.isNotBlank()) {
+                            TankStorage.setYouTubeOAuthCreds(context, YouTubeOAuthCreds(cid, csec))
+                            statusMsg = "Saved Google TV OAuth credentials — now tap 'Sign In' in the YouTube tab on TV!"
+                            onConfigChanged()
+                        } else {
+                            statusMsg = "Enter both Google TV OAuth Client ID and Client Secret"
+                            isError = true
+                        }
+                    }
+                    "yt_logout" -> {
+                        TankStorage.saveYouTubeAuthSession(context, null)
+                        statusMsg = "Signed out of YouTube"
+                        onConfigChanged()
+                    }
                     "upload_font" -> {
                         val tmpPath = files["font_file"]
                         val origName = session.parameters["font_file"]?.firstOrNull().orEmpty()
@@ -422,6 +444,9 @@ class PhoneConfigServer(
         val m3uUrl = TankStorage.getM3uUrl(context)
         val epgUrl = TankStorage.getEpgUrl(context)
         val xtream = TankStorage.getXtreamConfig(context)
+        val ytCreds = TankStorage.getYouTubeOAuthCreds(context)
+        val ytSession = TankStorage.getYouTubeAuthSession(context)
+        val detectedEpg = LiveTvEngine.detectedM3uEpgUrls.firstOrNull().orEmpty()
         val settings = TankStorage.getSettings(context)
         val customFonts = TankStorage.listCustomFonts(context)
 
@@ -573,7 +598,7 @@ class PhoneConfigServer(
                 <a class="tab active" href="/">⚙ Setup & Addons</a>
               </div>
               <h2>Nuvio Tank Companion</h2>
-              <div class="sub">Fire OS 5 • v0.6 Setup, IPTV EPG, Subtitle Fonts & PIN Backup</div>
+              <div class="sub">Fire OS 5 • v0.7.5 Setup, IPTV EPG, YouTube OAuth, Subtitle Fonts & PIN Backup</div>
               ${if (statusMsg.isNotBlank()) "<div class='msg'>${escapeHtml(statusMsg)}</div>" else ""}
 
               <h3>▶ Play on TV Now (Remote Cast)</h3>
@@ -603,12 +628,28 @@ class PhoneConfigServer(
                 <input type="text" name="m3u_url" value="${escapeHtml(m3uUrl)}" placeholder="M3U URL: https://.../playlist.m3u8"/>
                 <div style="margin-top:8px"><button type="submit">Save M3U Playlist</button></div>
               </form>
+              ${if (epgUrl.isBlank() && detectedEpg.isNotBlank()) "<div class='addon-tags' style='margin-bottom:6px'>Auto-detected from M3U header: ${escapeHtml(detectedEpg)}</div>" else ""}
               <form method="post" style="display:inline-block;width:100%">
                 <input type="hidden" name="action" value="save_epg"/>
                 <input type="text" name="epg_url" value="${escapeHtml(epgUrl)}" placeholder="XMLTV EPG URL: https://.../epg.xml or .xml.gz"/>
                 <div style="margin-top:8px"><button type="submit">Save XMLTV EPG</button></div>
               </form>
               $xtEpgBtn
+
+              <h3>3b. YouTube Account (Home, Subscriptions & Watch Later)</h3>
+              <div class="sub" style="margin-bottom:8px">
+                Status: <strong style="color:#00E5FF">${if (ytSession != null) "Signed In" else if (ytCreds != null) "Credentials Saved — Tap Sign In on TV" else "Not Configured"}</strong><br/>
+                Create a free <em>TVs and Limited Input devices</em> OAuth Client in Google Cloud Console (enable YouTube Data API v3), paste it here once, then scan the QR code inside the YouTube tab on TV.
+              </div>
+              <form method="post" style="margin-bottom:8px">
+                <input type="hidden" name="action" value="save_yt_oauth"/>
+                <input type="text" name="yt_client_id" value="${escapeHtml(ytCreds?.clientId ?: "")}" placeholder="Google TV OAuth Client ID (...apps.googleusercontent.com)" style="margin-bottom:8px"/>
+                <input type="password" name="yt_client_secret" value="${escapeHtml(ytCreds?.clientSecret ?: "")}" placeholder="Google TV OAuth Client Secret"/>
+                <div style="margin-top:8px;display:flex;gap:8px">
+                  <button type="submit">Save OAuth Keys</button>
+                </div>
+              </form>
+              ${if (ytSession != null) """<form method="post" style="margin-bottom:10px"><input type="hidden" name="action" value="yt_logout"/><button class="danger small" type="submit">Sign Out YouTube</button></form>""" else ""}
 
               <h3>4. Custom Subtitle Fonts (.ttf / .otf — e.g. Lexend Deca)</h3>
               <form method="post" enctype="multipart/form-data" style="display:flex;gap:8px;margin-bottom:10px">

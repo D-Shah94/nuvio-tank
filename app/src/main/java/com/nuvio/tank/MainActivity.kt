@@ -131,7 +131,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(UiHelpers.dp(context, 8), 0, 0, UiHelpers.dp(context, 2))
         }
         clockProfileTv = TextView(this).apply {
-            text = "v0.7"
+            text = "v0.7.5"
             setTextColor(ThemeColors.TEXT_SECONDARY)
             textSize = 10.5f
             maxLines = 1
@@ -318,7 +318,7 @@ class MainActivity : AppCompatActivity() {
         val time = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
         val acc = TankStorage.getAccountSession(this)
         val profName = acc?.profiles?.firstOrNull { it.profileIndex == acc.activeProfileIndex }?.name
-        clockProfileTv.text = if (!profName.isNullOrBlank()) "$time  •  $profName" else "$time  •  v0.7"
+        clockProfileTv.text = if (!profName.isNullOrBlank()) "$time  •  $profName" else "$time  •  v0.7.5"
     }
 
     private fun applyLiveTvVisibility() {
@@ -1188,6 +1188,85 @@ class MainActivity : AppCompatActivity() {
         filterRow.addView(filterInput)
         filterRow.addView(filterGoBtn)
 
+        // Compact Live TV Now & Next EPG Guide Strip
+        val epgStrip = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = UiHelpers.roundedBg(
+                context, ThemeColors.BG_SURFACE, ThemeColors.BORDER_NORMAL, strokeDp = 1, radiusDp = 8
+            )
+            val p = UiHelpers.dp(context, 9)
+            setPadding(p, UiHelpers.dp(context, 7), p, UiHelpers.dp(context, 7))
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = UiHelpers.dp(context, 7) }
+        }
+        val epgNowTv = TextView(this).apply {
+            setTextColor(ThemeColors.TEXT_PRIMARY)
+            textSize = 12.5f
+            typeface = Typeface.DEFAULT_BOLD
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        val epgNextTv = TextView(this).apply {
+            setTextColor(ThemeColors.TEXT_SECONDARY)
+            textSize = 11f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, UiHelpers.dp(context, 2), 0, UiHelpers.dp(context, 4))
+        }
+        val epgProgTrack = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#2A2F42"))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, UiHelpers.dp(context, 4)
+            )
+        }
+        val epgProgFill = View(this).apply {
+            setBackgroundColor(ThemeColors.ACCENT)
+            layoutParams = FrameLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT)
+        }
+        epgProgTrack.addView(epgProgFill)
+        epgStrip.addView(epgNowTv)
+        epgStrip.addView(epgNextTv)
+        epgStrip.addView(epgProgTrack)
+
+        var focusedLiveChannel: LiveChannel? = null
+        fun updateEpgStrip(ch: LiveChannel?) {
+            focusedLiveChannel = ch
+            if (ch == null) {
+                epgStrip.visibility = View.GONE
+                return
+            }
+            val nn = LiveTvEngine.getNowNext(ch)
+            if (nn.now == null && nn.next == null) {
+                epgStrip.visibility = View.GONE
+                return
+            }
+            epgStrip.visibility = View.VISIBLE
+            val nowProg = nn.now
+            epgNowTv.text = if (nowProg != null) {
+                "${ch.name}  •  NOW (${nowProg.timeWindow()}): ${nowProg.title}"
+            } else {
+                "${ch.name}  •  EPG Guide"
+            }
+            epgNextTv.text = nn.next?.let { "NEXT (${it.timeWindow()}): ${it.title}" } ?: "No upcoming programme listed"
+            if (nowProg != null) {
+                epgProgTrack.visibility = View.VISIBLE
+                val pct = nowProg.progressPercent()
+                epgProgTrack.post {
+                    val w = epgProgTrack.width
+                    if (w > 0) {
+                        epgProgFill.layoutParams = FrameLayout.LayoutParams(
+                            (w * pct / 100).coerceAtLeast(UiHelpers.dp(this, 4)),
+                            ViewGroup.LayoutParams.MATCH_PARENT
+                        )
+                    }
+                }
+            } else {
+                epgProgTrack.visibility = View.GONE
+            }
+        }
+
         val statusTv = TextView(this).apply {
             text = "Loading Live TV channels..."
             setTextColor(ThemeColors.TEXT_SECONDARY)
@@ -1199,6 +1278,7 @@ class MainActivity : AppCompatActivity() {
         var filteredChannels: List<LiveChannel> = emptyList()
         var displayedCount = 0
         var activeGroup = "All Channels"
+        var epgStatusSuffix = ""
         lateinit var chAdapter: LiveChannelAdapter
 
         fun toggleStarInPlace(ch: LiveChannel, adapterPos: Int) {
@@ -1210,9 +1290,13 @@ class MainActivity : AppCompatActivity() {
         chAdapter = LiveChannelAdapter(
             onClick = { chIndex ->
                 val ch = filteredChannels.getOrNull(chIndex) ?: return@LiveChannelAdapter
-                launchLiveChannel(ch, filteredChannels, chIndex)
+                val fullIdx = allChannels.indexOfFirst { it === ch }.takeIf { it >= 0 } ?: 0
+                launchLiveChannel(ch, allChannels, fullIdx)
             },
-            onFocus = { ch, pos -> focusedCardAction = { toggleStarInPlace(ch, pos) } },
+            onFocus = { ch, pos ->
+                focusedCardAction = { toggleStarInPlace(ch, pos) }
+                updateEpgStrip(ch)
+            },
             onLongClick = { ch, pos -> toggleStarInPlace(ch, pos) }
         )
 
@@ -1240,6 +1324,7 @@ class MainActivity : AppCompatActivity() {
         })
 
         container.addView(filterRow)
+        container.addView(epgStrip)
         container.addView(statusTv)
         container.addView(recycler)
         contentHost.addView(container)
@@ -1286,7 +1371,7 @@ class MainActivity : AppCompatActivity() {
                 groupBtn.text = "Group: $activeGroup ▾"
                 chAdapter.submit(filteredChannels.take(displayedCount), favs)
                 recycler.scrollToPosition(0)
-                statusTv.text = "${filteredChannels.size} channels  •  Press ☰ or hold OK to star ★ Favorite"
+                statusTv.text = "${filteredChannels.size} of ${allChannels.size} channels$epgStatusSuffix  •  ☰ / hold OK = ★"
             }
 
             groupBtn.setOnClickListener {
@@ -1323,9 +1408,16 @@ class MainActivity : AppCompatActivity() {
             applyFilters()
 
             // Load XMLTV EPG sequentially after channels render so both don't spike the 33 MB heap together
-            val epgCount = LiveTvEngine.loadEpgIfConfigured(this@MainActivity)
-            if (epgCount > 0 && chAdapter.itemCount > 0) {
-                chAdapter.notifyItemRangeChanged(0, chAdapter.itemCount)
+            val epgRes = LiveTvEngine.loadEpgIfConfigured(this@MainActivity, allChannels)
+            epgStatusSuffix = when {
+                epgRes.matchedChannels > 0 -> "  •  EPG: ${epgRes.matchedChannels} ch (${epgRes.sourceLabel})"
+                !epgRes.errorMessage.isNullOrBlank() -> "  •  EPG: ${epgRes.errorMessage}"
+                else -> ""
+            }
+            statusTv.text = "${filteredChannels.size} of ${allChannels.size} channels$epgStatusSuffix  •  ☰ / hold OK = ★"
+            if (epgRes.matchedChannels > 0) {
+                if (chAdapter.itemCount > 0) chAdapter.notifyItemRangeChanged(0, chAdapter.itemCount)
+                updateEpgStrip(focusedLiveChannel ?: filteredChannels.firstOrNull())
             }
         }
     }
@@ -1542,6 +1634,44 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
 
+        val ytSession = TankStorage.getYouTubeAuthSession(this)
+        headerRow.addView(Button(this).apply {
+            text = if (ytSession != null) "✓ YouTube Account ▾" else "Sign In YouTube (QR)"
+            isAllCaps = false
+            setTextColor(if (ytSession != null) ThemeColors.ACCENT else ThemeColors.TEXT_PRIMARY)
+            textSize = 12f
+            background = UiHelpers.focusableBg(
+                context,
+                normalColor = if (ytSession != null) ThemeColors.BG_SURFACE else ThemeColors.ACCENT_DIM
+            )
+            val h = UiHelpers.dp(context, 12)
+            val v = UiHelpers.dp(context, 6)
+            setPadding(h, v, h, v)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { rightMargin = UiHelpers.dp(context, 8) }
+            setOnClickListener {
+                if (ytSession != null) {
+                    UiHelpers.showTvPickerDialog(
+                        this@MainActivity,
+                        "YouTube Account",
+                        listOf("Re-link with QR Code", "Sign Out of YouTube"),
+                        0,
+                        this
+                    ) { idx ->
+                        if (idx == 0) showYouTubeQrLoginDialog(this)
+                        else {
+                            TankStorage.saveYouTubeAuthSession(this@MainActivity, null)
+                            UiHelpers.showQuickToast(this@MainActivity, "Signed out of YouTube")
+                            renderYouTube()
+                        }
+                    }
+                } else {
+                    showYouTubeQrLoginDialog(this)
+                }
+            }
+        })
+
         val installedClients = SmartTubeHelper.findInstalledClients(this)
         val preferredClient = SmartTubeHelper.findPreferredSmartTube(this)
         if (preferredClient != null) {
@@ -1550,7 +1680,7 @@ class MainActivity : AppCompatActivity() {
                 isAllCaps = false
                 setTextColor(ThemeColors.TEXT_PRIMARY)
                 textSize = 12f
-                background = UiHelpers.focusableBg(context, normalColor = ThemeColors.ACCENT_DIM)
+                background = UiHelpers.focusableBg(context)
                 val h = UiHelpers.dp(context, 12)
                 val v = UiHelpers.dp(context, 6)
                 setPadding(h, v, h, v)
@@ -1608,15 +1738,21 @@ class MainActivity : AppCompatActivity() {
         searchRow.addView(searchGoBtn)
         container.addView(searchRow)
 
-        val categories = listOf(
-            "Trending" to "Trending",
-            "Recent" to "__RECENT__",
-            "Trailers" to "official movie trailers 2026",
-            "Tech" to "tech reviews",
-            "Gaming" to "gaming highlights",
-            "Music" to "official music videos",
-            "News" to "world news today"
-        )
+        val categories = buildList {
+            if (ytSession != null) {
+                add("Home" to "__YT_FEED:FEwhat_to_watch")
+                add("Subscriptions" to "__YT_FEED:FEsubscriptions")
+                add("Watch Later" to "__YT_FEED:VLWL")
+                add("YT History" to "__YT_FEED:FEhistory")
+            }
+            add("Trending" to "Trending")
+            add("Local Recent" to "__RECENT__")
+            add("Trailers" to "official movie trailers 2026")
+            add("Tech" to "tech reviews")
+            add("Gaming" to "gaming highlights")
+            add("Music" to "official music videos")
+            add("News" to "world news today")
+        }
         val catScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
             layoutParams = LinearLayout.LayoutParams(
@@ -1670,12 +1806,16 @@ class MainActivity : AppCompatActivity() {
 
             statusTv.text = "Loading $label..."
             loadJob = scope.launch {
-                val (videos, err) = YouTubeEngine.fetchCategoryOrSearch(query)
+                val (videos, err) = if (query.startsWith("__YT_FEED:")) {
+                    YouTubeAuthEngine.fetchBrowseFeed(this@MainActivity, query.removePrefix("__YT_FEED:"))
+                } else {
+                    YouTubeEngine.fetchCategoryOrSearch(query)
+                }
                 ytAdapter.submit(videos)
                 statusTv.text = when {
-                    videos.isNotEmpty() -> "${videos.size} videos • Ad-free + SponsorBlock inside Nuvio Tank"
-                    !err.isNullOrBlank() -> "YouTube error: $err"
-                    else -> "No videos found for \"$query\"."
+                    videos.isNotEmpty() -> "${videos.size} videos ($label) • Ad-free + SponsorBlock + 0–200% Bluetooth Vol"
+                    !err.isNullOrBlank() -> err
+                    else -> "No videos found for $label."
                 }
             }
         }
@@ -1720,6 +1860,8 @@ class MainActivity : AppCompatActivity() {
             searchInput.setText(initialSearch)
             loadYouTube("\"$initialSearch\"", initialSearch)
             ytGrid.requestFocus()
+        } else if (ytSession != null) {
+            loadYouTube("Subscriptions", "__YT_FEED:FEsubscriptions")
         } else {
             loadYouTube("Trending", "Trending")
         }
@@ -2228,11 +2370,23 @@ class MainActivity : AppCompatActivity() {
                 typeface = Typeface.DEFAULT_BOLD
             })
             accInfo.addView(TextView(this).apply {
-                text = "Scan the QR code on your phone to sign in and auto-load addons, Continue Watching & library."
+                text = "1-tap approve from nuvio.tv on your phone (no password typing needed)."
                 setTextColor(ThemeColors.TEXT_SECONDARY)
                 textSize = 11f
             })
             accCard.addView(accInfo)
+
+            accCard.addView(Button(this).apply {
+                text = "1-Tap nuvio.tv QR"
+                isAllCaps = false
+                setTextColor(ThemeColors.TEXT_PRIMARY)
+                textSize = 12f
+                background = UiHelpers.focusableBg(context, normalColor = ThemeColors.ACCENT_DIM)
+                val h = UiHelpers.dp(context, 12)
+                val v = UiHelpers.dp(context, 7)
+                setPadding(h, v, h, v)
+                setOnClickListener { showNuvioQrLoginDialog(this) }
+            })
         } else {
             val activeProf = account.profiles.firstOrNull { it.profileIndex == account.activeProfileIndex }
             accInfo.addView(TextView(this).apply {
@@ -2294,6 +2448,9 @@ class MainActivity : AppCompatActivity() {
                 val h = UiHelpers.dp(context, 10)
                 val v = UiHelpers.dp(context, 6)
                 setPadding(h, v, h, v)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { rightMargin = UiHelpers.dp(context, 6) }
                 setOnClickListener {
                     UiHelpers.showQuickToast(this@MainActivity, "Syncing Nuvio Cloud...")
                     scope.launch {
@@ -2302,6 +2459,23 @@ class MainActivity : AppCompatActivity() {
                         UiHelpers.showQuickToast(this@MainActivity, res.summary, long = true)
                         renderAddons()
                     }
+                }
+            })
+
+            accCard.addView(Button(this).apply {
+                text = "Sign Out"
+                isAllCaps = false
+                setTextColor(Color.WHITE)
+                textSize = 11.5f
+                background = UiHelpers.focusableBg(context, normalColor = ThemeColors.DANGER)
+                val h = UiHelpers.dp(context, 10)
+                val v = UiHelpers.dp(context, 6)
+                setPadding(h, v, h, v)
+                setOnClickListener {
+                    TankStorage.saveAccountSession(this@MainActivity, null)
+                    updateClockAndProfile()
+                    UiHelpers.showQuickToast(this@MainActivity, "Signed out of Nuvio")
+                    renderAddons()
                 }
             })
         }
@@ -2890,6 +3064,15 @@ class MainActivity : AppCompatActivity() {
         }
 
         addSettingRow(
+            "Show Stream Info Banner on Start",
+            "Briefly shows resolution (4K/1080p), codec, active decoder & bitrate when playback starts",
+            { if (TankStorage.getSettings(this).showStreamInfoOnStart) "ON" else "OFF" }
+        ) { _, refresh ->
+            TankStorage.updateSettings(this) { it.copy(showStreamInfoOnStart = !it.showStreamInfoOnStart) }
+            refresh()
+        }
+
+        addSettingRow(
             "Playback Engine",
             "Internal ExoPlayer includes FFmpeg audio, 0–200% volume & clean subtitles",
             { if (TankStorage.getSettings(this).useExternalPlayer) "External Player" else "Internal ExoPlayer" }
@@ -2914,7 +3097,7 @@ class MainActivity : AppCompatActivity() {
         val totalMb = mi.totalMem / (1024 * 1024)
 
         col.addView(TextView(this).apply {
-            text = "Device: ${Build.MODEL} • Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) • RAM: ${availMb}MB free / ${totalMb}MB total • Nuvio Tank v0.7"
+            text = "Device: ${Build.MODEL} • Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) • RAM: ${availMb}MB free / ${totalMb}MB total • Nuvio Tank v0.7.5"
             setTextColor(ThemeColors.TEXT_SECONDARY)
             textSize = 11f
             setPadding(UiHelpers.dp(context, 4), UiHelpers.dp(context, 12), 0, 0)
@@ -3051,6 +3234,242 @@ class MainActivity : AppCompatActivity() {
             withContext(Dispatchers.Main) {
                 UiHelpers.showQuickToast(this@MainActivity, "Installed: ${added.name}", long = true)
                 if (activeSection == Section.ADDONS) renderAddons()
+            }
+        }
+    }
+
+    private fun showNuvioQrLoginDialog(restoreFocusTo: View) {
+        val dialog = Dialog(this)
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        var pollJob: Job? = null
+
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            background = UiHelpers.roundedBg(this@MainActivity, ThemeColors.BG_RAIL, ThemeColors.ACCENT, 1, 12)
+            val p = UiHelpers.dp(context, 20)
+            setPadding(p, p, p, p)
+        }
+        panel.addView(TextView(this).apply {
+            text = "1-Tap Nuvio.tv Sign-In"
+            setTextColor(ThemeColors.ACCENT)
+            textSize = 17f
+            typeface = Typeface.DEFAULT_BOLD
+        })
+        val statusTv = TextView(this).apply {
+            text = "Requesting nuvio.tv sign-in code..."
+            setTextColor(ThemeColors.TEXT_SECONDARY)
+            textSize = 12f
+            gravity = Gravity.CENTER
+            setPadding(0, UiHelpers.dp(context, 6), 0, UiHelpers.dp(context, 12))
+        }
+        panel.addView(statusTv)
+
+        val qrIv = ImageView(this).apply {
+            val sz = UiHelpers.dp(context, 190)
+            layoutParams = LinearLayout.LayoutParams(sz, sz)
+            setBackgroundColor(Color.WHITE)
+            visibility = View.GONE
+        }
+        panel.addView(qrIv)
+
+        val codeTv = TextView(this).apply {
+            setTextColor(ThemeColors.TEXT_PRIMARY)
+            textSize = 22f
+            typeface = Typeface.MONOSPACE
+            gravity = Gravity.CENTER
+            setPadding(0, UiHelpers.dp(context, 10), 0, UiHelpers.dp(context, 4))
+            visibility = View.GONE
+        }
+        panel.addView(codeTv)
+
+        val urlTv = TextView(this).apply {
+            setTextColor(ThemeColors.ACCENT)
+            textSize = 11.5f
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, UiHelpers.dp(context, 12))
+            visibility = View.GONE
+        }
+        panel.addView(urlTv)
+
+        val cancelBtn = Button(this).apply {
+            text = "Cancel"
+            isAllCaps = false
+            setTextColor(ThemeColors.TEXT_PRIMARY)
+            background = UiHelpers.focusableBg(context)
+            val h = UiHelpers.dp(context, 18)
+            val v = UiHelpers.dp(context, 8)
+            setPadding(h, v, h, v)
+            setOnClickListener { dialog.dismiss() }
+        }
+        panel.addView(cancelBtn)
+
+        dialog.setContentView(panel)
+        dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+        dialog.setOnDismissListener {
+            pollJob?.cancel()
+            restoreFocusTo.post { restoreFocusTo.requestFocus() }
+        }
+        dialog.show()
+        cancelBtn.post { cancelBtn.requestFocus() }
+
+        pollJob = scope.launch {
+            val start = NuvioCloudSync.startQrLogin()
+            if (start.error != null || start.deviceCode.isBlank()) {
+                statusTv.text = start.error ?: "Could not start nuvio.tv QR login."
+                return@launch
+            }
+
+            qrIv.setImageBitmap(UiHelpers.generateQrBitmap(start.qrUrl, 380))
+            qrIv.visibility = View.VISIBLE
+            codeTv.text = start.userCode
+            codeTv.visibility = View.VISIBLE
+            urlTv.text = start.verificationUri
+            urlTv.visibility = View.VISIBLE
+            statusTv.text = "Scan with your phone camera & tap Approve on nuvio.tv"
+
+            var intervalSec = start.pollIntervalSec.coerceAtLeast(2)
+            while (dialog.isShowing) {
+                delay(intervalSec * 1000L)
+                when (val poll = NuvioCloudSync.pollQrLogin(start.deviceCode, start.deviceNonce)) {
+                    is NuvioQrPollResult.Pending -> {
+                        poll.nextIntervalSec?.let { intervalSec = it.coerceAtLeast(2) }
+                    }
+                    is NuvioQrPollResult.Approved -> {
+                        statusTv.text = "Approved! Syncing addons, Continue Watching & library..."
+                        val syncRes = NuvioCloudSync.exchangeQrLogin(
+                            this@MainActivity,
+                            start.deviceCode,
+                            start.deviceNonce
+                        )
+                        if (syncRes.success) {
+                            NuvioCloudSync.hydrateMissingProgressMeta(this@MainActivity)
+                            updateClockAndProfile()
+                            cachedHomeCatalogRows = emptyList()
+                            UiHelpers.showQuickToast(this@MainActivity, syncRes.summary, long = true)
+                            dialog.dismiss()
+                            renderAddons()
+                        } else {
+                            statusTv.text = syncRes.summary
+                        }
+                        return@launch
+                    }
+                    is NuvioQrPollResult.Terminal -> {
+                        statusTv.text = poll.reason
+                        return@launch
+                    }
+                }
+            }
+        }
+    }
+
+    private fun showYouTubeQrLoginDialog(restoreFocusTo: View) {
+        val dialog = Dialog(this)
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        var pollJob: Job? = null
+
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            background = UiHelpers.roundedBg(this@MainActivity, ThemeColors.BG_RAIL, ThemeColors.ACCENT, 1, 12)
+            val p = UiHelpers.dp(context, 20)
+            setPadding(p, p, p, p)
+        }
+        panel.addView(TextView(this).apply {
+            text = "Sign In to YouTube"
+            setTextColor(ThemeColors.ACCENT)
+            textSize = 17f
+            typeface = Typeface.DEFAULT_BOLD
+        })
+        val statusTv = TextView(this).apply {
+            text = "Requesting Google TV device code..."
+            setTextColor(ThemeColors.TEXT_SECONDARY)
+            textSize = 12f
+            gravity = Gravity.CENTER
+            setPadding(0, UiHelpers.dp(context, 6), 0, UiHelpers.dp(context, 12))
+        }
+        panel.addView(statusTv)
+
+        val qrIv = ImageView(this).apply {
+            val sz = UiHelpers.dp(context, 185)
+            layoutParams = LinearLayout.LayoutParams(sz, sz)
+            setBackgroundColor(Color.WHITE)
+            visibility = View.GONE
+        }
+        panel.addView(qrIv)
+
+        val codeTv = TextView(this).apply {
+            setTextColor(ThemeColors.TEXT_PRIMARY)
+            textSize = 22f
+            typeface = Typeface.MONOSPACE
+            gravity = Gravity.CENTER
+            setPadding(0, UiHelpers.dp(context, 10), 0, UiHelpers.dp(context, 4))
+            visibility = View.GONE
+        }
+        panel.addView(codeTv)
+
+        val urlTv = TextView(this).apply {
+            setTextColor(ThemeColors.ACCENT)
+            textSize = 12f
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, UiHelpers.dp(context, 12))
+            visibility = View.GONE
+        }
+        panel.addView(urlTv)
+
+        val cancelBtn = Button(this).apply {
+            text = "Cancel"
+            isAllCaps = false
+            setTextColor(ThemeColors.TEXT_PRIMARY)
+            background = UiHelpers.focusableBg(context)
+            val h = UiHelpers.dp(context, 18)
+            val v = UiHelpers.dp(context, 8)
+            setPadding(h, v, h, v)
+            setOnClickListener { dialog.dismiss() }
+        }
+        panel.addView(cancelBtn)
+
+        dialog.setContentView(panel)
+        dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+        dialog.setOnDismissListener {
+            pollJob?.cancel()
+            restoreFocusTo.post { restoreFocusTo.requestFocus() }
+        }
+        dialog.show()
+        cancelBtn.post { cancelBtn.requestFocus() }
+
+        pollJob = scope.launch {
+            val start = YouTubeAuthEngine.startDeviceLogin(this@MainActivity)
+            if (start.error != null || start.deviceCode.isBlank()) {
+                statusTv.text = start.error ?: "Could not start Google TV sign-in."
+                return@launch
+            }
+
+            qrIv.setImageBitmap(UiHelpers.generateQrBitmap(start.verificationUrl, 360))
+            qrIv.visibility = View.VISIBLE
+            codeTv.text = start.userCode
+            codeTv.visibility = View.VISIBLE
+            urlTv.text = start.verificationUrl
+            urlTv.visibility = View.VISIBLE
+            statusTv.text = "Scan QR or visit google.com/device on your phone & enter the code above"
+
+            var intervalSec = start.intervalSec.coerceAtLeast(3)
+            while (dialog.isShowing) {
+                delay(intervalSec * 1000L)
+                when (val poll = YouTubeAuthEngine.pollDeviceLogin(this@MainActivity, start.deviceCode, intervalSec)) {
+                    is YouTubePollResult.Pending -> Unit
+                    is YouTubePollResult.SlowDown -> intervalSec = poll.nextIntervalSec
+                    is YouTubePollResult.Approved -> {
+                        UiHelpers.showQuickToast(this@MainActivity, "YouTube signed in! Loading Subscriptions...", long = true)
+                        dialog.dismiss()
+                        renderYouTube()
+                        return@launch
+                    }
+                    is YouTubePollResult.Failed -> {
+                        statusTv.text = poll.reason
+                        return@launch
+                    }
+                }
             }
         }
     }
@@ -3741,7 +4160,7 @@ class MainActivity : AppCompatActivity() {
 
             val nn = LiveTvEngine.getNowNext(ch)
             val epgLine = buildList {
-                nn.now?.let { add("Now: ${it.title}") }
+                nn.now?.let { add("Now (${it.timeWindow()}): ${it.title}") }
                 nn.next?.let { add("Next: ${it.title}") }
             }.joinToString("  •  ")
             if (epgLine.isNotBlank()) {
