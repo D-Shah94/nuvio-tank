@@ -70,6 +70,7 @@ android {
     kotlinOptions {
         jvmTarget = "17"
     }
+}
 
 // Automatically ensures Mozilla CAs + Fire OS 5 raster PNG icon/banner exist for local & CI builds
 val prepareFireOsResources by tasks.registering {
