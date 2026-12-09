@@ -21,8 +21,12 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
 
       - name: Restore persistent debug keystore
-        if: ${{ secrets.ANDROID_DEBUG_KEYSTORE_BASE64 != '' }}
-        run: echo "${{ secrets.ANDROID_DEBUG_KEYSTORE_BASE64 }}" | base64 --decode > app/debug.keystore
+        env:
+          ANDROID_DEBUG_KEYSTORE_BASE64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$ANDROID_DEBUG_KEYSTORE_BASE64" ]; then
+            printf '%s' "$ANDROID_DEBUG_KEYSTORE_BASE64" | base64 --decode > app/debug.keystore
+          fi
 
       - name: Build Debug APK
         env:
