@@ -998,8 +998,6 @@ object TankStorage {
             .putBoolean("set_home_addon_cats", next.showAddonCatalogsOnHome)
             .putBoolean("set_show_livetv", next.showLiveTvTab)
             .putBoolean("set_stream_info_banner", next.showStreamInfoOnStart)
-            .apply()            .putBoolean("set_home_addon_cats", next.showAddonCatalogsOnHome)
-            .putBoolean("set_show_livetv", next.showLiveTvTab)
             .apply()
         return next
     }
