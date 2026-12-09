@@ -230,6 +230,16 @@ object UiHelpers {
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply { bottomMargin = dp(context, 6) }
+                setOnFocusChangeListener { _, hasFocus ->
+                    typeface = if (hasFocus || isSel) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                    setTextColor(
+                        when {
+                            hasFocus -> Color.WHITE
+                            isSel -> ThemeColors.ACCENT
+                            else -> ThemeColors.TEXT_PRIMARY
+                        }
+                    )
+                }
                 setOnClickListener {
                     dialog.dismiss()
                     onSelected(idx)
@@ -255,7 +265,14 @@ object UiHelpers {
             restoreFocusTo?.post { restoreFocusTo.requestFocus() }
         }
         dialog.show()
-        focusTarget?.post { focusTarget?.requestFocus() }
+        focusTarget?.post {
+            val target = focusTarget ?: return@post
+            target.requestFocus()
+            scroll.post {
+                val targetY = (target.top - dp(context, 90)).coerceAtLeast(0)
+                scroll.scrollTo(0, targetY)
+            }
+        }
     }
 
     fun languageDisplayName(code: String?): String {

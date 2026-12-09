@@ -64,7 +64,35 @@ class PhoneConfigServer(
             )
         }
 
-        // 3. Plain or PIN-Encrypted JSON Backup Download
+        // 3. Direct File-Upload Backup Restore (no clipboard/textarea limit)
+        if (session.method == Method.POST && uri == "/api/restore") {
+            return runCatching {
+                val rawJson = readRawBody(session)
+                val pin = session.headers["x-backup-pin"]?.trim()
+                    ?: session.parameters["pin"]?.firstOrNull().orEmpty().trim()
+                val (ok, msg) = TankStorage.importBackupJson(context, rawJson, pin)
+                if (ok) onConfigChanged()
+                val status = if (ok) Response.Status.OK else Response.Status.BAD_REQUEST
+                newFixedLengthResponse(status, "text/plain", msg)
+            }.getOrElse { e ->
+                newFixedLengthResponse(Response.Status.BAD_REQUEST, "text/plain", "Restore error: ${e.message}")
+            }
+        }
+
+        // 4. Direct File-Upload Nuvio Collections Import (matches Desktop Nuvio / Kaptain export)
+        if (session.method == Method.POST && uri == "/api/import-collections") {
+            return runCatching {
+                val rawJson = readRawBody(session)
+                val (ok, msg) = TankStorage.importCollectionsJson(context, rawJson)
+                if (ok) onConfigChanged()
+                val status = if (ok) Response.Status.OK else Response.Status.BAD_REQUEST
+                newFixedLengthResponse(status, "text/plain", msg)
+            }.getOrElse { e ->
+                newFixedLengthResponse(Response.Status.BAD_REQUEST, "text/plain", "Import error: ${e.message}")
+            }
+        }
+
+        // 5. Plain or PIN-Encrypted JSON Backup Download
         if (session.method == Method.GET && uri == "/backup.json") {
             val pin = session.parameters["pin"]?.firstOrNull().orEmpty().trim()
             val json = TankStorage.exportBackupJson(context, pin)
@@ -74,12 +102,28 @@ class PhoneConfigServer(
             }
         }
 
-        // 4. Dedicated Phone TV Remote & Search Keyboard Page
+        // 6. Dedicated Phone TV Remote & Search Keyboard Page
         if (uri == "/remote") {
             return serveRemotePage(session)
         }
 
         return serveSetupPage(session)
+    }
+
+    private fun readRawBody(session: IHTTPSession, maxBytes: Int = 20 * 1024 * 1024): String {
+        val contentLength = session.headers["content-length"]?.toIntOrNull() ?: 0
+        if (contentLength <= 0 || contentLength > maxBytes) {
+            throw IllegalArgumentException("Invalid upload size ($contentLength bytes)")
+        }
+        val buffer = ByteArray(contentLength)
+        var read = 0
+        val input = session.inputStream
+        while (read < contentLength) {
+            val n = input.read(buffer, read, contentLength - read)
+            if (n <= 0) break
+            read += n
+        }
+        return String(buffer, 0, read, Charsets.UTF_8)
     }
 
     private fun serveRemotePage(session: IHTTPSession): Response {
@@ -289,7 +333,7 @@ class PhoneConfigServer(
                         val url = session.parameters["url"]?.firstOrNull().orEmpty()
                         if (url.trim().startsWith("http", true) || url.trim().startsWith("stremio://", true)) {
                             val added = TankStorage.addAddon(context, url)
-                            statusMsg = "Installed addon: ${added.name}"
+                            statusMsg = "Installed addon: ${added.name} (${added.catalogs.size} catalogs)"
                             onConfigChanged()
                         } else {
                             statusMsg = "URL must start with https:// or stremio://"
@@ -369,11 +413,11 @@ class PhoneConfigServer(
                         if (cid.isBlank() && csec.isBlank()) {
                             TankStorage.setYouTubeOAuthCreds(context, null)
                             TankStorage.saveYouTubeAuthSession(context, null)
-                            statusMsg = "Cleared YouTube OAuth credentials & signed out"
+                            statusMsg = "Cleared custom OAuth override & signed out"
                             onConfigChanged()
                         } else if (cid.isNotBlank() && csec.isNotBlank()) {
                             TankStorage.setYouTubeOAuthCreds(context, YouTubeOAuthCreds(cid, csec))
-                            statusMsg = "Saved Google TV OAuth credentials — now tap 'Sign In' in the YouTube tab on TV!"
+                            statusMsg = "Saved custom Google TV OAuth credentials"
                             onConfigChanged()
                         } else {
                             statusMsg = "Enter both Google TV OAuth Client ID and Client Secret"
@@ -420,17 +464,12 @@ class PhoneConfigServer(
                     }
                     "set_audio_lang" -> {
                         val lang = session.parameters["lang"]?.firstOrNull() ?: "en"
-                        TankStorage.updateSettings(context) { it.copy(preferredAudioLang = lang) }
-                        statusMsg = "Preferred audio language updated"
+                        val animeLang = session.parameters["anime_lang"]?.firstOrNull() ?: "ja"
+                        TankStorage.updateSettings(context) {
+                            it.copy(preferredAudioLang = lang, preferredAnimeAudioLang = animeLang)
+                        }
+                        statusMsg = "Audio & Anime language preferences updated"
                         onConfigChanged()
-                    }
-                    "import_backup" -> {
-                        val rawJson = session.parameters["backup_json"]?.firstOrNull().orEmpty()
-                        val pin = session.parameters["backup_pin"]?.firstOrNull().orEmpty().trim()
-                        val (ok, msg) = TankStorage.importBackupJson(context, rawJson, pin)
-                        statusMsg = msg
-                        isError = !ok
-                        if (ok) onConfigChanged()
                     }
                 }
             }.onFailure {
@@ -441,6 +480,7 @@ class PhoneConfigServer(
 
         val account = TankStorage.getAccountSession(context)
         val addons = TankStorage.getAddons(context)
+        val collections = TankStorage.getCollections(context)
         val m3uUrl = TankStorage.getM3uUrl(context)
         val epgUrl = TankStorage.getEpgUrl(context)
         val xtream = TankStorage.getXtreamConfig(context)
@@ -544,7 +584,7 @@ class PhoneConfigServer(
 
         val langOptions = listOf(
             "en" to "English",
-            "ja" to "Japanese (Anime)",
+            "ja" to "Japanese",
             "es" to "Spanish",
             "fr" to "French",
             "hi" to "Hindi",
@@ -553,6 +593,11 @@ class PhoneConfigServer(
         ).joinToString("") { (code, label) ->
             val sel = if (settings.preferredAudioLang == code) "selected" else ""
             "<option value=\"$code\" $sel>$label</option>"
+        }
+
+        val animeLangOptions = AnimeAudioMode.entries.joinToString("") { mode ->
+            val sel = if (settings.preferredAnimeAudioLang.equals(mode.key, true)) "selected" else ""
+            "<option value=\"${mode.key}\" $sel>${mode.label}</option>"
         }
 
         val xtEpgBtn = if (xtream != null && xtream.isValid) {
@@ -574,8 +619,7 @@ class PhoneConfigServer(
                 h2 { color: #00E5FF; margin: 0 0 4px; }
                 h3 { color: #CBD5E1; margin: 22px 0 10px; font-size: 15.5px; }
                 .sub { color: #9DA5B8; font-size: 13px; margin-bottom: 14px; }
-                input, select, textarea { width: 100%; padding: 11px; border-radius: 8px; border: 1px solid #2A3045; background: #171A27; color: #fff; font-size: 14.5px; }
-                textarea { min-height: 90px; font-family: monospace; font-size: 12px; }
+                input, select { width: 100%; padding: 11px; border-radius: 8px; border: 1px solid #2A3045; background: #171A27; color: #fff; font-size: 14.5px; }
                 button, a.btn { display: inline-block; text-decoration: none; padding: 10px 15px; border: 0; border-radius: 8px; background: #00E5FF; color: #051318; font-weight: 700; cursor: pointer; font-size: 13.5px; white-space: nowrap; }
                 button.secondary, a.btn.secondary { background: #23283B; color: #F4F6FA; border: 1px solid #353D58; }
                 button.danger { background: #DC2626; color: #fff; }
@@ -590,6 +634,7 @@ class PhoneConfigServer(
                 .addon-url { font-size: 11.5px; color: #9DA5B8; overflow-wrap: anywhere; word-break: break-word; }
                 .msg { background: ${if (isError) "#451A1A" else "#123B2B"}; border: 1px solid ${if (isError) "#B91C1C" else "#1E6B4B"}; color: ${if (isError) "#FECACA" else "#A7F3D0"}; padding: 12px; border-radius: 8px; margin-bottom: 16px; font-size: 14px; }
                 .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 8px; }
+                .status-note { font-size: 13px; margin-top: 8px; color: #9DA5B8; }
               </style>
             </head>
             <body>
@@ -597,8 +642,8 @@ class PhoneConfigServer(
                 <a class="tab" href="/remote">📱 TV Remote</a>
                 <a class="tab active" href="/">⚙ Setup & Addons</a>
               </div>
-              <h2>Nuvio Tank Companion</h2>
-              <div class="sub">Fire OS 5 • v0.7.5 Setup, IPTV EPG, YouTube OAuth, Subtitle Fonts & PIN Backup</div>
+              <h2>Nuvio Tank Local Dashboard</h2>
+              <div class="sub">v0.8.0 • LAN Remote, IPTV EPG, Collections Import, Subtitle Fonts & File Backup</div>
               ${if (statusMsg.isNotBlank()) "<div class='msg'>${escapeHtml(statusMsg)}</div>" else ""}
 
               <h3>▶ Play on TV Now (Remote Cast)</h3>
@@ -638,15 +683,14 @@ class PhoneConfigServer(
 
               <h3>3b. YouTube Account (Home, Subscriptions & Watch Later)</h3>
               <div class="sub" style="margin-bottom:8px">
-                Status: <strong style="color:#00E5FF">${if (ytSession != null) "Signed In" else if (ytCreds != null) "Credentials Saved — Tap Sign In on TV" else "Not Configured"}</strong><br/>
-                Create a free <em>TVs and Limited Input devices</em> OAuth Client in Google Cloud Console (enable YouTube Data API v3), paste it here once, then scan the QR code inside the YouTube tab on TV.
+                Status: <strong style="color:#00E5FF">${if (ytSession != null) "Signed In" else if (ytCreds != null) "Ready — Tap Sign In YouTube (QR) on TV" else "Not Configured"}</strong>
               </div>
               <form method="post" style="margin-bottom:8px">
                 <input type="hidden" name="action" value="save_yt_oauth"/>
-                <input type="text" name="yt_client_id" value="" placeholder="Optional override: Google TV OAuth Client ID (leave blank to use built-in)" style="margin-bottom:8px"/>
+                <input type="text" name="yt_client_id" value="" placeholder="Optional override: Google TV OAuth Client ID (leave blank for built-in)" style="margin-bottom:8px"/>
                 <input type="password" name="yt_client_secret" value="" placeholder="Optional override: Google TV OAuth Client Secret"/>
                 <div style="margin-top:8px;display:flex;gap:8px">
-                  <button type="submit">Save OAuth Keys</button>
+                  <button type="submit">Save Custom OAuth Keys</button>
                 </div>
               </form>
               ${if (ytSession != null) """<form method="post" style="margin-bottom:10px"><input type="hidden" name="action" value="yt_logout"/><button class="danger small" type="submit">Sign Out YouTube</button></form>""" else ""}
@@ -659,11 +703,20 @@ class PhoneConfigServer(
               </form>
               $fontRows
 
-              <h3>5. Preferred Audio Language</h3>
-              <form method="post" style="display:flex;gap:10px">
+              <h3>5. Audio Languages (Movies/TV & Separate Anime Preference)</h3>
+              <form method="post">
                 <input type="hidden" name="action" value="set_audio_lang"/>
-                <select name="lang">$langOptions</select>
-                <button type="submit">Save</button>
+                <div class="grid2" style="margin-bottom:8px">
+                  <div>
+                    <div class="addon-tags">Movies & TV Shows</div>
+                    <select name="lang">$langOptions</select>
+                  </div>
+                  <div>
+                    <div class="addon-tags">Anime (Movies & Series)</div>
+                    <select name="anime_lang">$animeLangOptions</select>
+                  </div>
+                </div>
+                <button type="submit">Save Audio Preferences</button>
               </form>
 
               <h3>6. Install Addon Manually</h3>
@@ -676,17 +729,85 @@ class PhoneConfigServer(
               <h3>Installed Addons (${addons.size})</h3>
               $addonRows
 
-              <h3>7. Backup & Restore (Optional AES-GCM PIN Encryption)</h3>
+              <h3>7. Nuvio Collections Import (${collections.size} loaded)</h3>
+              <div class="sub" style="margin-bottom:8px">Import a collections JSON exported from Desktop Nuvio / Kaptain.stream if not auto-synced via cloud.</div>
+              <div style="display:flex;gap:8px;align-items:center">
+                <input type="file" id="collectionsFile" accept=".json,application/json"/>
+                <button type="button" class="secondary" onclick="uploadCollections()">Import File</button>
+              </div>
+              <div id="collectionsStatus" class="status-note"></div>
+
+              <h3>8. Backup & File Restore (Optional AES-GCM PIN Encryption)</h3>
               <form method="get" action="/backup.json" style="display:flex;gap:8px;margin-bottom:12px">
                 <input type="password" name="pin" placeholder="Optional PIN to encrypt backup (leave blank for plain JSON)"/>
                 <button class="secondary" type="submit">Download Backup</button>
               </form>
-              <form method="post">
-                <input type="hidden" name="action" value="import_backup"/>
-                <input type="password" name="backup_pin" placeholder="PIN (only if backup is encrypted)" style="margin-bottom:8px"/>
-                <textarea name="backup_json" placeholder="Paste nuvio-tank-backup.json here to restore..."></textarea>
-                <div style="margin-top:8px"><button class="secondary" type="submit">Restore Backup</button></div>
-              </form>
+              <div style="background:#171A27;border:1px solid #262B3E;padding:12px;border-radius:10px">
+                <input type="password" id="restorePin" placeholder="PIN (only if backup is encrypted)" style="margin-bottom:8px"/>
+                <input type="file" id="backupFile" accept=".json,application/json" style="margin-bottom:10px"/>
+                <button type="button" onclick="uploadBackup()">Upload & Restore Backup File</button>
+                <div id="restoreStatus" class="status-note"></div>
+              </div>
+
+              <script>
+                async function uploadBackup() {
+                  const fileInput = document.getElementById('backupFile');
+                  const pinInput = document.getElementById('restorePin');
+                  const status = document.getElementById('restoreStatus');
+                  if (!fileInput.files || !fileInput.files.length) {
+                    status.style.color = '#FECACA';
+                    status.textContent = 'Select a nuvio-tank-backup.json file first.';
+                    return;
+                  }
+                  status.style.color = '#00E5FF';
+                  status.textContent = 'Uploading and restoring...';
+                  try {
+                    const text = await fileInput.files[0].text();
+                    const res = await fetch('/api/restore', {
+                      method: 'POST',
+                      headers: {
+                        'Content-Type': 'application/json',
+                        'X-Backup-Pin': pinInput.value.trim()
+                      },
+                      body: text
+                    });
+                    const msg = await res.text();
+                    status.style.color = res.ok ? '#A7F3D0' : '#FECACA';
+                    status.textContent = msg;
+                    if (res.ok) setTimeout(() => window.location.reload(), 900);
+                  } catch (e) {
+                    status.style.color = '#FECACA';
+                    status.textContent = 'Upload error: ' + e.message;
+                  }
+                }
+
+                async function uploadCollections() {
+                  const fileInput = document.getElementById('collectionsFile');
+                  const status = document.getElementById('collectionsStatus');
+                  if (!fileInput.files || !fileInput.files.length) {
+                    status.style.color = '#FECACA';
+                    status.textContent = 'Select a collections .json file first.';
+                    return;
+                  }
+                  status.style.color = '#00E5FF';
+                  status.textContent = 'Importing collections...';
+                  try {
+                    const text = await fileInput.files[0].text();
+                    const res = await fetch('/api/import-collections', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: text
+                    });
+                    const msg = await res.text();
+                    status.style.color = res.ok ? '#A7F3D0' : '#FECACA';
+                    status.textContent = msg;
+                    if (res.ok) setTimeout(() => window.location.reload(), 900);
+                  } catch (e) {
+                    status.style.color = '#FECACA';
+                    status.textContent = 'Import error: ' + e.message;
+                  }
+                }
+              </script>
             </body>
             </html>
         """.trimIndent()

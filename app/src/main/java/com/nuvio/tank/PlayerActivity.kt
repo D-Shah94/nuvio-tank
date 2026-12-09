@@ -17,9 +17,11 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import coil.load
 import androidx.annotation.OptIn
 import androidx.appcompat.app.AppCompatActivity
 import androidx.media3.common.C
@@ -110,6 +112,9 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
     private lateinit var quickMenuDrawer: FrameLayout
     private lateinit var quickMenuScroll: ScrollView
     private lateinit var quickMenuContent: LinearLayout
+    private lateinit var ytLoadingOverlay: FrameLayout
+    private lateinit var ytLoadingThumb: ImageView
+    private lateinit var ytLoadingTitle: TextView
 
     // Session state
     private var contentId = ""
@@ -123,7 +128,10 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
     private var episodeTitle = ""
     private var resumePosMs = 0L
     private var isLiveTv = false
+    private var isAnimeTitle = false
+    private var animeAudioPromptShown = false
     private var youtubeVideoId: String? = null
+    private var pendingYoutubeResolveJob: Job? = null
 
     private var streams: List<StreamItem> = emptyList()
     private var currentStreamIdx = 0
@@ -296,6 +304,8 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
         resumePosMs = srcIntent.getLongExtra("resumePosMs", 0L)
         expectedRuntimeMs = srcIntent.getLongExtra("expectedRuntimeMs", 0L)
         imdbIdOverride = srcIntent.getStringExtra("imdbId") ?: ""
+        isAnimeTitle = srcIntent.getBooleanExtra("isAnime", false)
+        animeAudioPromptShown = false
         isLiveTv = srcIntent.getBooleanExtra("isLiveTv", false) || contentType == "live"
         currentStreamIdx = srcIntent.getIntExtra("streamIndex", 0)
 
@@ -323,7 +333,54 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
             youtubeVideoId = streams.getOrNull(currentStreamIdx)?.ytId
         }
 
+        val pendingYtId = srcIntent.getStringExtra("pendingYoutubeVideoId")
+        if (streams.isEmpty() && !pendingYtId.isNullOrBlank()) {
+            youtubeVideoId = pendingYtId
+            titleText.text = displayTitle
+            updateHintText()
+            updateTopBarVisibility()
+            showYouTubeLoadingSplash(
+                title = displayTitle,
+                thumbUrl = srcIntent.getStringExtra("pendingYoutubeThumb")
+                    ?: "https://i.ytimg.com/vi/$pendingYtId/hqdefault.jpg"
+            )
+            pendingYoutubeResolveJob?.cancel()
+            pendingYoutubeResolveJob = scope.launch {
+                val resolved = YouTubeStreamPrefetcher.getOrResolve(this@PlayerActivity, pendingYtId)
+                if (resolved.streams.isEmpty()) {
+                    ytLoadingOverlay.visibility = View.GONE
+                    if (SmartTubeHelper.openVideoInClient(this@PlayerActivity, pendingYtId)) {
+                        UiHelpers.showQuickToast(this@PlayerActivity, "Opening in SmartTube...")
+                    } else {
+                        UiHelpers.showQuickToast(
+                            this@PlayerActivity,
+                            "Could not play video: ${resolved.error ?: "unavailable"}",
+                            long = true
+                        )
+                    }
+                    finish()
+                    return@launch
+                }
+                contentId = "yt_${resolved.videoId}"
+                contentType = "youtube"
+                contentName = resolved.title
+                displayTitle = resolved.title
+                isLiveTv = resolved.isLive
+                youtubeVideoId = resolved.videoId
+                streams = resolved.streams
+                externalSubs = resolved.subtitles
+                relatedYouTubeVideos = resolved.relatedVideos
+                titleText.text = displayTitle
+                updateHintText()
+                updateTopBarVisibility()
+                fetchSkipSegmentsAsync()
+                startStream(0, 0L)
+            }
+            return true
+        }
+
         if (streams.isEmpty()) return false
+        ytLoadingOverlay.visibility = View.GONE
 
         if (isLiveTv) {
             liveChannels.getOrNull(currentLiveChannelIdx)?.let { ch ->
@@ -378,6 +435,57 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
         applySubtitleStyle()
         applyAspectMode()
         root.addView(playerView)
+
+        // Full-screen YouTube Thumbnail Backdrop shown while stream resolves/buffers
+        ytLoadingOverlay = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            visibility = View.GONE
+            isFocusable = false
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        ytLoadingThumb = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            alpha = 0.55f
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        val ytBannerBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            background = UiHelpers.roundedBg(context, Color.parseColor("#CC0A0B11"), ThemeColors.ACCENT, 1, 10)
+            val h = UiHelpers.dp(context, 20)
+            val v = UiHelpers.dp(context, 12)
+            setPadding(h, v, h, v)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            ).apply { bottomMargin = UiHelpers.dp(context, 42) }
+        }
+        ytLoadingTitle = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            gravity = Gravity.CENTER
+        }
+        val ytLoadingSub = TextView(this).apply {
+            text = "Preparing playback..."
+            setTextColor(ThemeColors.ACCENT)
+            textSize = 12f
+            setPadding(0, UiHelpers.dp(context, 4), 0, 0)
+        }
+        ytBannerBox.addView(ytLoadingTitle)
+        ytBannerBox.addView(ytLoadingSub)
+        ytLoadingOverlay.addView(ytLoadingThumb)
+        ytLoadingOverlay.addView(ytBannerBox)
+        root.addView(ytLoadingOverlay)
 
         // Top Interactive Pill Bar (shown when user presses OK; reachable via DPAD_UP while HUD is open)
         topOverlayBar = LinearLayout(this).apply {
@@ -675,6 +783,19 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
         topChannelsBtn.visibility = if (isLiveTv && liveChannels.size > 1) View.VISIBLE else View.GONE
     }
 
+    private fun showYouTubeLoadingSplash(title: String, thumbUrl: String?) {
+        ytLoadingTitle.text = title
+        if (!thumbUrl.isNullOrBlank()) {
+            ytLoadingThumb.load(thumbUrl) {
+                size(640, 360)
+                crossfade(false)
+            }
+        } else {
+            ytLoadingThumb.setImageDrawable(null)
+        }
+        ytLoadingOverlay.visibility = View.VISIBLE
+    }
+
     // =========================================================================
     // HUD Visibility Helpers (Seek-Only vs Interactive HUD)
     // =========================================================================
@@ -926,8 +1047,9 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
             val builder = buildUponParameters()
                 .setExceedRendererCapabilitiesIfNecessary(true)
 
-            if (settings.preferredAudioLang != "auto") {
-                builder.setPreferredAudioLanguages(*langAliases(settings.preferredAudioLang))
+            val targetAudioLang = MediaClassifier.effectiveAudioLang(isAnimeTitle, settings)
+            if (!targetAudioLang.isNullOrBlank() && targetAudioLang != "auto") {
+                builder.setPreferredAudioLanguages(*langAliases(targetAudioLang))
             }
             when (settings.preferredSubLang) {
                 "off" -> builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
@@ -1024,6 +1146,10 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
         })
 
         exo.addListener(object : Player.Listener {
+            override fun onRenderedFirstFrame() {
+                ytLoadingOverlay.visibility = View.GONE
+            }
+
             override fun onTracksChanged(tracks: Tracks) {
                 val audioSig = buildAudioTrackSignature(tracks)
                 val audioChanged = audioSig.isNotEmpty() && audioSig != lastAudioTrackSignature
@@ -1066,9 +1192,14 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
                         return
                     }
                 }
+                ytLoadingOverlay.visibility = View.GONE
+                val curS = streams.getOrNull(currentStreamIdx)
+                val curCh = liveChannels.getOrNull(currentLiveChannelIdx)
+                val is4kLikely = (curS?.resolution == "4K") ||
+                    (isLiveTv && curCh != null && MediaClassifier.isLikely4kLiveChannel(curCh.name, curCh.group, curCh.url))
                 UiHelpers.showQuickToast(
                     this@PlayerActivity,
-                    "Playback error (${error.errorCodeName}). Choose another stream from the menu.",
+                    MediaClassifier.friendlyPlaybackError(error, is4kLikely),
                     long = true
                 )
                 openQuickMenu(
@@ -1278,6 +1409,16 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
         val audioGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }
         if (audioGroups.isEmpty()) return
 
+        val effectiveLang = MediaClassifier.effectiveAudioLang(isAnimeTitle, s)
+        val supportedCount = audioGroups.sumOf { g -> (0 until g.length).count { g.isTrackSupported(it, true) } }
+        if (effectiveLang == null && supportedCount > 1 && !animeAudioPromptShown && !quickMenuOpen) {
+            animeAudioPromptShown = true
+            UiHelpers.showQuickToast(this, "Multiple anime audio tracks — choose your preferred language")
+            openQuickMenu(MenuPage.AUDIO)
+            return
+        }
+        val targetLang = effectiveLang ?: "ja"
+
         var bestGroup: Tracks.Group? = null
         var bestIdx = -1
         var bestScore = Int.MIN_VALUE
@@ -1293,12 +1434,12 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
                     score -= 500
                 }
 
-                if (s.preferredAudioLang != "auto") {
+                if (targetLang != "auto") {
                     val rawLang = fmt.language.orEmpty().trim().lowercase()
                     val isUnd = rawLang.isBlank() || rawLang == "und" || rawLang == "zxx"
                     when {
-                        matchesLanguage(fmt, s.preferredAudioLang) -> score += 200
-                        isUnd && !hasExplicitForeignLabel(fmt.label, s.preferredAudioLang) -> score += 20
+                        matchesLanguage(fmt, targetLang) -> score += 200
+                        isUnd && !hasExplicitForeignLabel(fmt.label, targetLang) -> score += 20
                         else -> score -= 120
                     }
                 }
@@ -1736,7 +1877,8 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
     }
 
     private fun getFilteredChannelMenuEntries(): List<Pair<Int, LiveChannel>> {
-        return when (channelMenuGroup) {
+        val hide4k = TankStorage.getSettings(this).hide4kLiveChannels
+        val base = when (channelMenuGroup) {
             "All Channels" -> liveChannels.mapIndexed { idx, ch -> idx to ch }
             "⭐ Favorites" -> {
                 val favs = TankStorage.getFavoriteChannels(this)
@@ -1748,6 +1890,9 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
                 recents.mapNotNull { byKey[it] }
             }
             else -> liveChannels.mapIndexedNotNull { idx, ch -> if (ch.group == channelMenuGroup) idx to ch else null }
+        }
+        return if (!hide4k) base else base.filter { (idx, ch) ->
+            idx == currentLiveChannelIdx || !MediaClassifier.isLikely4kLiveChannel(ch.name, ch.group, ch.url)
         }
     }
 
@@ -2422,10 +2567,12 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
 
     private fun switchToRelatedYouTube(video: YouTubeVideoItem) {
         TankStorage.recordYouTubeHistory(this, video)
-        UiHelpers.showQuickToast(this, "Loading ${video.title.take(36)}...")
-        scope.launch {
-            val resolved = YouTubeEngine.resolvePlayback(this@PlayerActivity, video.videoId)
+        showYouTubeLoadingSplash(video.title, video.thumbnailUrl)
+        pendingYoutubeResolveJob?.cancel()
+        pendingYoutubeResolveJob = scope.launch {
+            val resolved = YouTubeStreamPrefetcher.getOrResolve(this@PlayerActivity, video.videoId)
             if (resolved.streams.isEmpty()) {
+                ytLoadingOverlay.visibility = View.GONE
                 UiHelpers.showQuickToast(this@PlayerActivity, "Could not load video: ${resolved.error ?: "unavailable"}", long = true)
                 return@launch
             }
@@ -2747,7 +2894,12 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
         UiHelpers.showQuickToast(this, "Loading S${next.season}E${next.episode}...")
 
         scope.launch {
-            val nextStreams = AddonEngine.fetchStreams(this@PlayerActivity, "series", next.id)
+                val nextStreams = AddonEngine.fetchStreams(
+                context = this@PlayerActivity,
+                type = "series",
+                videoId = next.id,
+                isAnimeTitle = isAnimeTitle
+            )
             if (nextStreams.isEmpty()) {
                 UiHelpers.showQuickToast(this@PlayerActivity, "No streams found for next episode", long = true)
                 return@launch
@@ -2840,6 +2992,7 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
         volumeHideJob?.cancel()
         hudHideJob?.cancel()
         infoBannerHideJob?.cancel()
+        pendingYoutubeResolveJob?.cancel()
         seekRefreshJob?.cancel()
         subtitleShiftDebounceJob?.cancel()
         releasePlayerOnly()

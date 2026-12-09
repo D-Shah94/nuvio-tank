@@ -10,6 +10,10 @@ import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.TimeUnit
 
 data class MetaItem(
@@ -26,7 +30,9 @@ data class MetaItem(
     val trailerYtId: String? = null,
     val cast: List<String> = emptyList(),
     val director: String = "",
-    val imdbId: String? = null
+    val imdbId: String? = null,
+    val originalLanguage: String = "",
+    val country: String = ""
 )
 
 data class EpisodeItem(
@@ -84,7 +90,7 @@ object AddonEngine {
                     .readTimeout(timeoutSec, TimeUnit.SECONDS)
                     .build()
             }
-            val req = Request.Builder().url(url).header("User-Agent", "NuvioTank/0.7").build()
+            val req = Request.Builder().url(url).header("User-Agent", "NuvioTank/0.8").build()
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@runCatching null
                 resp.body?.string()?.let { JSONObject(it) }
@@ -103,6 +109,23 @@ object AddonEngine {
         return "${stream.addonName.lowercase()}|${stream.resolution}|${stream.codec}|${stream.sizeText}|$coreTitle"
     }
 
+    fun isLikelyUnreleased(releaseInfo: String): Boolean {
+        val raw = releaseInfo.trim()
+        if (raw.isBlank()) return false
+        val nowMs = System.currentTimeMillis()
+        if (raw.length >= 10 && raw[4] == '-' && raw[7] == '-') {
+            val parsed = runCatching {
+                SimpleDateFormat("yyyy-MM-dd", Locale.US)
+                    .apply { timeZone = TimeZone.getTimeZone("UTC") }
+                    .parse(raw.take(10))?.time
+            }.getOrNull()
+            if (parsed != null) return parsed > nowMs
+        }
+        val startYear = Regex("^(\\d{4})").find(raw)?.groupValues?.get(1)?.toIntOrNull() ?: return false
+        val currentYear = Calendar.getInstance().get(Calendar.YEAR)
+        return startYear > currentYear
+    }
+
     fun parseRuntimeMs(runtime: String): Long {
         if (runtime.isBlank()) return 0L
         val lower = runtime.lowercase()
@@ -118,10 +141,6 @@ object AddonEngine {
         return if (mOnly != null && mOnly > 0L) mOnly * 60_000L else 0L
     }
 
-    /**
-     * Fires parallel 2-second Range/HEAD probes against the top [maxCandidates] HTTP streams
-     * to skip dead debrid/HTTP links before launching ExoPlayer.
-     */
     suspend fun probeFirstAliveStreamIndex(
         streams: List<StreamItem>,
         maxCandidates: Int = 3
@@ -145,7 +164,7 @@ object AddonEngine {
                     val reqBuilder = Request.Builder()
                         .url(url)
                         .header("Range", "bytes=0-0")
-                        .header("User-Agent", "NuvioTank/0.6")
+                        .header("User-Agent", "NuvioTank/0.8")
                     headers.forEach { (k, v) -> reqBuilder.header(k, v) }
                     fastClient.newCall(reqBuilder.build()).execute().use { resp ->
                         resp.code in 200..299 || resp.code == 405 || resp.code == 416
@@ -180,10 +199,12 @@ object AddonEngine {
                     poster = m.optString("poster").takeIf { it.isNotBlank() },
                     background = m.optString("background").takeIf { it.isNotBlank() },
                     description = m.optString("description", ""),
-                    releaseInfo = m.optString("releaseInfo", m.optString("year", "")),
+                    releaseInfo = m.optString("releaseInfo", m.optString("year", m.optString("released", ""))),
                     imdbRating = m.optString("imdbRating", ""),
                     runtime = m.optString("runtime", ""),
-                    genres = genres
+                    genres = genres,
+                    originalLanguage = m.optString("original_language", m.optString("language", "")),
+                    country = m.optString("country", "")
                 )
             )
         }
@@ -202,7 +223,7 @@ object AddonEngine {
         val extras = mutableListOf<String>()
         if (!searchQuery.isNullOrBlank()) {
             extras.add("search=${enc(searchQuery)}")
-        } else if (!genre.isNullOrBlank() && genre != "Popular") {
+        } else if (!genre.isNullOrBlank() && genre != "Popular" && genre != "All") {
             extras.add("genre=${enc(genre)}")
         }
         if (skip > 0) {
@@ -225,9 +246,6 @@ object AddonEngine {
         return parseMetaDetail(json, type, id)
     }
 
-    /**
-     * Resolves metadata across Cinemeta and installed metadata addons (supporting both tt: and tmdb: IDs).
-     */
     suspend fun fetchMeta(context: Context, type: String, id: String): MetaDetail? {
         val cinemetaBase = TankStorage.DEFAULT_CINEMETA.removeSuffix("/manifest.json")
         val addons = TankStorage.getAddons(context)
@@ -304,6 +322,9 @@ object AddonEngine {
             ?: m.optString("id").takeIf { it.startsWith("tt", ignoreCase = true) }
             ?: fallbackId.takeIf { it.startsWith("tt", ignoreCase = true) }
 
+        val origLang = m.optString("original_language", m.optString("language", "")).trim()
+        val country = m.optString("country", "").trim()
+
         val item = MetaItem(
             id = m.optString("id", fallbackId).ifBlank { fallbackId },
             type = m.optString("type", type),
@@ -318,7 +339,9 @@ object AddonEngine {
             trailerYtId = trailerYtId,
             cast = cast,
             director = directorList.joinToString(", "),
-            imdbId = resolvedImdbId
+            imdbId = resolvedImdbId,
+            originalLanguage = origLang,
+            country = country
         )
 
         val episodes = mutableListOf<EpisodeItem>()
@@ -349,7 +372,8 @@ object AddonEngine {
         context: Context,
         type: String,
         videoId: String,
-        preferredImdbVideoId: String? = null
+        preferredImdbVideoId: String? = null,
+        isAnimeTitle: Boolean = false
     ): List<StreamItem> {
         val lookupOrder = buildList {
             if (!preferredImdbVideoId.isNullOrBlank() &&
@@ -367,12 +391,13 @@ object AddonEngine {
         }
 
         val settings = TankStorage.getSettings(context)
+        val effectiveLang = MediaClassifier.effectiveAudioLang(isAnimeTitle, settings) ?: "auto"
         val addons = TankStorage.getAddons(context)
             .filter { it.manifestUrl != TankStorage.DEFAULT_CINEMETA && it.hasStreams }
 
         var raw: List<StreamItem> = emptyList()
         for (queryId in lookupOrder) {
-            raw = fetchStreamsFromAddons(addons, type, queryId, settings)
+            raw = fetchStreamsFromAddons(addons, type, queryId, effectiveLang, settings.skipAudioDescription)
             if (raw.isNotEmpty()) break
         }
 
@@ -393,7 +418,8 @@ object AddonEngine {
         addons: List<AddonConfig>,
         type: String,
         videoId: String,
-        settings: TankSettings
+        preferredLang: String,
+        skipAd: Boolean
     ): List<StreamItem> = coroutineScope {
         val encodedId = enc(videoId)
         addons.map { addon ->
@@ -430,8 +456,8 @@ object AddonEngine {
                                 externalUrl = extUrl,
                                 ytId = ytId,
                                 headers = headers,
-                                preferredLang = settings.preferredAudioLang,
-                                skipAd = settings.skipAudioDescription
+                                preferredLang = preferredLang,
+                                skipAd = skipAd
                             )
                         )
                     }
@@ -440,10 +466,6 @@ object AddonEngine {
         }.awaitAll().flatten()
     }
 
-    /**
-     * Strips subtitle-only segments/lines (e.g. "💬 🇪🇸 🇫🇷 🇵🇱" or "Subs: PL, ES") so
-     * embedded subtitle language lists never trigger false foreign-audio penalties.
-     */
     private fun stripSubtitleMetadata(rawLabel: String): String {
         val cleanedLines = rawLabel.lines().mapNotNull { line ->
             val trimmed = line.trim()
@@ -567,7 +589,6 @@ object AddonEngine {
             "DTS", "FLAC/Opus", "TrueHD" -> score += 4
         }
 
-        // TRaSH-aligned release quality & group tiering
         val isCamOrTs = Regex("\\b(cam|hdcam|ts|hdts|telesync|telecine|tc|workprint|r5|scr|dvdscr)\\b")
             .containsMatchIn(lower)
         val isVettedGroup = Regex(
@@ -591,9 +612,6 @@ object AddonEngine {
             }
         }
 
-        // Language & Audio Description analysis on subtitle-stripped text
-
-        // Language & Audio Description analysis on subtitle-stripped text
         val audioScope = stripSubtitleMetadata(rawTitle)
         val audioLower = audioScope.lowercase()
 
@@ -718,7 +736,6 @@ object AddonEngine {
         }.awaitAll().flatten()
     }
 
-    // Small process-death fallback serializer (primary handoff uses PlaybackSessionStore)
     fun serializeStreams(streams: List<StreamItem>): String {
         val arr = JSONArray()
         streams.take(25).forEach { s ->

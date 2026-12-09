@@ -43,6 +43,7 @@ class DetailActivity : AppCompatActivity() {
     private var contentGenres: List<String> = emptyList()
     private var expectedRuntimeMs: Long = 0L
     private var resolvedImdbId: String? = null
+    private var isAnimeTitle: Boolean = false
 
     private lateinit var titleTv: TextView
     private lateinit var metaBadgesRow: LinearLayout
@@ -324,9 +325,10 @@ class DetailActivity : AppCompatActivity() {
         }
         leftCol.addView(epPreviewTv)
 
-        episodeRecycler = RecyclerView(this).apply {
+        episodeRecycler = TvSafeRecyclerView(this).apply {
             layoutManager = LinearLayoutManager(this@DetailActivity)
             adapter = episodeAdapter
+            trapRightEdge = false
             visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
@@ -392,7 +394,7 @@ class DetailActivity : AppCompatActivity() {
         rightCol.addView(filterScroll)
         updateFilterButtonStyles()
 
-        streamRecycler = RecyclerView(this).apply {
+        streamRecycler = TvSafeRecyclerView(this).apply {
             layoutManager = LinearLayoutManager(this@DetailActivity)
             adapter = streamAdapter
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
@@ -528,11 +530,15 @@ class DetailActivity : AppCompatActivity() {
                 contentGenres = detail.meta.genres
                 expectedRuntimeMs = AddonEngine.parseRuntimeMs(detail.meta.runtime)
                 resolvedImdbId = detail.meta.imdbId
+                isAnimeTitle = MediaClassifier.isAnime(detail.meta)
                 trailerYtId = detail.meta.trailerYtId
                 // Keep synced Continue Watching title/poster fresh if opened from a tmdb: cloud item
                 TankStorage.updateWatchProgressMeta(this@DetailActivity, contentId, contentName, detail.meta.poster)
                 if (!trailerYtId.isNullOrBlank()) {
                     trailerBtn.visibility = View.VISIBLE
+                    trailerBtn.setOnFocusChangeListener { _, hasFocus ->
+                        if (hasFocus) trailerYtId?.let { YouTubeStreamPrefetcher.onVideoFocused(this@DetailActivity, it) }
+                    }
                 }
 
                 detail.meta.poster?.let {
@@ -727,7 +733,8 @@ class DetailActivity : AppCompatActivity() {
                 context = this@DetailActivity,
                 type = type,
                 videoId = videoId,
-                preferredImdbVideoId = imdbLookupId
+                preferredImdbVideoId = imdbLookupId,
+                isAnimeTitle = isAnimeTitle
             )
             isFetchingStreams = false
             allStreams = streams
@@ -749,37 +756,37 @@ class DetailActivity : AppCompatActivity() {
 
     private fun playTrailer() {
         val ytId = trailerYtId ?: return
-        UiHelpers.showQuickToast(this, "Loading trailer...")
-        scope.launch {
-            val resolved = YouTubeEngine.resolvePlayback(this@DetailActivity, ytId)
-            if (resolved.streams.isEmpty()) {
-                if (!SmartTubeHelper.openVideoInClient(this@DetailActivity, ytId)) {
-                    UiHelpers.showQuickToast(
-                        this@DetailActivity,
-                        "Trailer failed: ${resolved.error ?: "unavailable"}",
-                        long = true
-                    )
-                }
-                return@launch
-            }
+        val cached = YouTubeStreamPrefetcher.peekFresh(ytId)
+        if (cached != null && cached.streams.isNotEmpty()) {
             val sessionId = PlaybackSessionStore.put(
-                streams = resolved.streams,
-                externalSubs = resolved.subtitles,
-                youtubeVideoId = resolved.videoId,
-                relatedYouTubeVideos = resolved.relatedVideos
+                streams = cached.streams,
+                externalSubs = cached.subtitles,
+                youtubeVideoId = cached.videoId,
+                relatedYouTubeVideos = cached.relatedVideos
             )
             startActivity(
-                Intent(this@DetailActivity, PlayerActivity::class.java)
+                Intent(this, PlayerActivity::class.java)
                     .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                     .putExtra("sessionId", sessionId)
-                    .putExtra("contentId", "yt_${resolved.videoId}")
+                    .putExtra("contentId", "yt_${cached.videoId}")
                     .putExtra("type", "youtube")
                     .putExtra("contentName", "$contentName — Trailer")
                     .putExtra("displayTitle", "Trailer • $contentName")
-                    .putExtra("isLiveTv", resolved.isLive)
+                    .putExtra("isLiveTv", cached.isLive)
                     .putExtra("streamIndex", 0)
             )
+            return
         }
+        startActivity(
+            Intent(this, PlayerActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                .putExtra("contentId", "yt_$ytId")
+                .putExtra("type", "youtube")
+                .putExtra("contentName", "$contentName — Trailer")
+                .putExtra("displayTitle", "Trailer • $contentName")
+                .putExtra("pendingYoutubeVideoId", ytId)
+                .putExtra("pendingYoutubeThumb", contentPoster ?: "https://i.ytimg.com/vi/$ytId/hqdefault.jpg")
+        )
     }
 
     private fun launchBestWithPreflight(streamList: List<StreamItem>) {
@@ -883,6 +890,7 @@ class DetailActivity : AppCompatActivity() {
                 .putExtra("resumePosMs", savedPos)
                 .putExtra("expectedRuntimeMs", expectedRuntimeMs)
                 .putExtra("imdbId", resolvedImdbId ?: "")
+                .putExtra("isAnime", isAnimeTitle)
                 .putExtra("streamIndex", index)
         )
     }

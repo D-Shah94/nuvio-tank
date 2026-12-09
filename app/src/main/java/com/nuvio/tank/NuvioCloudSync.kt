@@ -169,7 +169,8 @@ object NuvioCloudSync {
                             manifestUrl = manifestUrl,
                             name = a.optString("name").ifBlank { "Nuvio Addon" },
                             hasStreams = true,
-                            hasSubtitles = true
+                            hasSubtitles = true,
+                            addonId = a.optString("addon_id", "")
                         )
                         if (merged.none { it.manifestUrl.equals(fetched.manifestUrl, true) }) {
                             merged.add(fetched)
@@ -181,21 +182,27 @@ object NuvioCloudSync {
             }
         }
 
-        // 3. Pull Library (also populates a fast lookup table for Watch Progress titles & posters)
+        // 3. Pull ALL Library pages (loop p_offset until the final page is smaller than pageSize)
         var syncedLibrary = 0
         val titleLookup = HashMap<String, Pair<String, String?>>()
         TankStorage.getLibrary(context).forEach { titleLookup[it.id] = it.name to it.poster }
 
-        val libBody = JSONObject()
-            .put("p_profile_id", activeProfile.profileIndex)
-            .put("p_limit", 500)
-            .put("p_offset", 0)
-        val libResp = postRpc(session.accessToken, "sync_pull_library", libBody)
-        if (libResp.first in 200..299 && libResp.second.startsWith("[")) {
+        val cloudLib = mutableListOf<LibraryEntry>()
+        val pageSize = 500
+        var offset = 0
+        while (offset < 2500) {
+            val libBody = JSONObject()
+                .put("p_profile_id", activeProfile.profileIndex)
+                .put("p_limit", pageSize)
+                .put("p_offset", offset)
+            val libResp = postRpc(session.accessToken, "sync_pull_library", libBody)
+            if (libResp.first !in 200..299 || !libResp.second.trimStart().startsWith("[")) break
+
+            var fetchedCount = 0
             runCatching {
                 val arr = JSONArray(libResp.second)
-                val cloudLib = mutableListOf<LibraryEntry>()
-                for (i in 0 until arr.length()) {
+                fetchedCount = arr.length()
+                for (i in 0 until fetchedCount) {
                     val item = arr.getJSONObject(i)
                     val cid = item.optString("content_id")
                     val ctype = item.optString("content_type", "movie")
@@ -214,44 +221,63 @@ object NuvioCloudSync {
                         )
                     }
                 }
-                if (cloudLib.isNotEmpty()) {
-                    val mergedLib = (cloudLib + TankStorage.getLibrary(context)).distinctBy { it.id }
-                    TankStorage.saveLibrary(context, mergedLib)
-                    syncedLibrary = cloudLib.size
-                }
             }
+            if (fetchedCount < pageSize) break
+            offset += pageSize
+        }
+        if (cloudLib.isNotEmpty()) {
+            val mergedLib = (cloudLib + TankStorage.getLibrary(context)).distinctBy { it.id }
+            TankStorage.saveLibrary(context, mergedLib)
+            syncedLibrary = cloudLib.size
         }
 
-        // 4. Pull recent Watched Items to grab extra titles for Continue Watching
-        val histBody = JSONObject()
-            .put("p_profile_id", activeProfile.profileIndex)
-            .put("p_page", 1)
-            .put("p_page_size", 150)
-        val histResp = postRpc(session.accessToken, "sync_pull_watched_items", histBody)
-        if (histResp.first in 200..299 && histResp.second.startsWith("[")) {
+        // 4. Pull recent Watched Items (pages 1 & 2) to enrich Continue Watching titles
+        for (histPage in 1..2) {
+            val histBody = JSONObject()
+                .put("p_profile_id", activeProfile.profileIndex)
+                .put("p_page", histPage)
+                .put("p_page_size", 150)
+            val histResp = postRpc(session.accessToken, "sync_pull_watched_items", histBody)
+            if (histResp.first !in 200..299 || !histResp.second.trimStart().startsWith("[")) break
+            var count = 0
             runCatching {
                 val arr = JSONArray(histResp.second)
-                for (i in 0 until arr.length()) {
+                count = arr.length()
+                for (i in 0 until count) {
                     val h = arr.getJSONObject(i)
                     val cid = h.optString("content_id")
-                    val title = h.optString("title").replace(Regex("\\s+S\\d+E\\d+.*$", RegexOption.IGNORE_CASE), "").trim()
+                    val title = h.optString("title")
+                        .replace(Regex("\\s+S\\d+E\\d+.*$", RegexOption.IGNORE_CASE), "")
+                        .trim()
                     if (cid.isNotBlank() && title.isNotBlank() && !titleLookup.containsKey(cid)) {
                         titleLookup[cid] = title to null
                     }
                 }
             }
+            if (count < 150) break
         }
 
-        // 5. Pull Watch Progress (exact v1.3 spec: position & duration are in ms, NO name/poster returned)
+        // 5. Pull Watch Progress (up to 500 entries, with fallback to 100 if server rejects large limit)
         var syncedProgress = 0
-        val progBody = JSONObject()
-            .put("p_profile_id", activeProfile.profileIndex)
-            .put("p_limit", 100)
-        val progResp = postRpc(session.accessToken, "sync_pull_watch_progress", progBody)
-        if (progResp.first in 200..299 && progResp.second.startsWith("[")) {
+        var progResp = postRpc(
+            session.accessToken,
+            "sync_pull_watch_progress",
+            JSONObject()
+                .put("p_profile_id", activeProfile.profileIndex)
+                .put("p_limit", 500)
+        )
+        if (progResp.first !in 200..299) {
+            progResp = postRpc(
+                session.accessToken,
+                "sync_pull_watch_progress",
+                JSONObject()
+                    .put("p_profile_id", activeProfile.profileIndex)
+                    .put("p_limit", 100)
+            )
+        }
+        if (progResp.first in 200..299 && progResp.second.trimStart().startsWith("[")) {
             runCatching {
                 val arr = JSONArray(progResp.second)
-                // Iterate oldest -> newest so latest episode per show wins cleanly while preserving last_watched
                 val rows = mutableListOf<JSONObject>()
                 for (i in 0 until arr.length()) rows.add(arr.getJSONObject(i))
                 rows.sortBy { it.optLong("last_watched", 0L) }
@@ -263,7 +289,6 @@ object NuvioCloudSync {
 
                     val rawPos = w.optLong("position", 0L)
                     val rawDur = w.optLong("duration", 0L)
-                    // Official v1.3 API uses milliseconds; guard legacy second-based rows just in case
                     val posMs = if (rawDur in 1..25_000L) rawPos * 1000L else rawPos
                     val durMs = if (rawDur in 1..25_000L) rawDur * 1000L else rawDur
                     if (durMs <= 0L) continue
@@ -301,10 +326,39 @@ object NuvioCloudSync {
             }
         }
 
+        // 6. Best-effort Nuvio Cloud Collections Pull
+        val syncedCollections = pullCollectionsSync(context, session.accessToken, activeProfile.profileIndex)
+        val colPart = if (syncedCollections > 0) " • $syncedCollections collections" else ""
+
         return SyncResult(
             true,
-            "Synced (${activeProfile.name}): $syncedAddons addons • $syncedLibrary library • $syncedProgress progress"
+            "Synced (${activeProfile.name}): $syncedAddons addons • $syncedLibrary library • $syncedProgress progress$colPart"
         )
+    }
+
+    private fun pullCollectionsSync(context: Context, accessToken: String, profileId: Int): Int {
+        val candidates = listOf(
+            { postRpc(accessToken, "sync_pull_collections", JSONObject().put("p_profile_id", profileId)) },
+            { getRest(accessToken, "/rest/v1/collections?select=*&profile_id=eq.$profileId&order=sort_order") },
+            { getRest(accessToken, "/rest/v1/user_collections?select=*&profile_id=eq.$profileId") }
+        )
+
+        for (call in candidates) {
+            val (code, body) = call()
+            if (code in 200..299 && body.trim().length > 2) {
+                val parsed = TankStorage.parseCollectionsArray(body)
+                if (parsed.isNotEmpty()) {
+                    val existingById = TankStorage.getCollections(context).associateBy { it.id }
+                    val merged = parsed.map { incoming ->
+                        val prev = existingById[incoming.id]
+                        if (prev != null) incoming.copy(enabled = prev.enabled) else incoming
+                    }
+                    TankStorage.saveCollections(context, merged)
+                    return merged.size
+                }
+            }
+        }
+        return 0
     }
 
     suspend fun syncAll(context: Context): SyncResult = withContext(Dispatchers.IO) {
@@ -313,29 +367,33 @@ object NuvioCloudSync {
 
     /**
      * Hydrates titles & posters for Continue Watching entries synced from Nuvio Cloud
-     * (whose sync_pull_watch_progress payload intentionally omits name & poster).
+     * in memory-safe batches of 8 (up to 40 active items).
      */
     suspend fun hydrateMissingProgressMeta(context: Context): Boolean = coroutineScope {
         val missing = TankStorage.getContinueWatching(context)
             .filter { !it.isCompleted && (it.name.isBlank() || it.poster.isNullOrBlank()) }
-            .take(12)
+            .take(40)
         if (missing.isEmpty()) return@coroutineScope false
 
-        val results = missing.map { item ->
-            async(Dispatchers.IO) {
-                val detail = AddonEngine.fetchMeta(context, item.type, item.contentId)
-                if (detail != null && (detail.meta.name.isNotBlank() || !detail.meta.poster.isNullOrBlank())) {
-                    TankStorage.updateWatchProgressMeta(
-                        context,
-                        item.contentId,
-                        detail.meta.name,
-                        detail.meta.poster
-                    )
-                    true
-                } else false
-            }
-        }.awaitAll()
-        results.any { it }
+        var anyUpdated = false
+        for (chunk in missing.chunked(8)) {
+            val results = chunk.map { item ->
+                async(Dispatchers.IO) {
+                    val detail = AddonEngine.fetchMeta(context, item.type, item.contentId)
+                    if (detail != null && (detail.meta.name.isNotBlank() || !detail.meta.poster.isNullOrBlank())) {
+                        TankStorage.updateWatchProgressMeta(
+                            context,
+                            item.contentId,
+                            detail.meta.name,
+                            detail.meta.poster
+                        )
+                        true
+                    } else false
+                }
+            }.awaitAll()
+            if (results.any { it }) anyUpdated = true
+        }
+        anyUpdated
     }
 
     // --- Official v1.3 Non-Destructive Write RPCs ---
@@ -455,7 +513,6 @@ object NuvioCloudSync {
         val nonce = generateDeviceNonce()
         val deviceName = Build.MODEL.orEmpty().ifBlank { "Fire TV Stick" }
 
-        // 1. Try v2 start_device_login_session (with standard nuvio.tv redirect URLs)
         for (redirectBase in listOf("https://nuvio.tv/link", "https://nuvio.tv/device", "https://nuvio.tv/tv-login")) {
             val params = JSONObject()
                 .put("p_device_nonce", nonce)
@@ -476,7 +533,6 @@ object NuvioCloudSync {
             }
         }
 
-        // 2. Fallback to start_tv_login_session (with p_device_name, then legacy without p_device_name)
         val legacyRedirect = "https://nuvio.tv/tv-login"
         var legacyParams = JSONObject()
             .put("p_device_nonce", nonce)
@@ -615,6 +671,21 @@ object NuvioCloudSync {
                 .header("Content-Type", "application/json")
                 .header("Accept", "application/json")
                 .post(bodyObj.toString().toRequestBody(JSON_MEDIA))
+                .build()
+            NetworkClient.httpClient.newCall(req).execute().use { resp ->
+                resp.code to resp.body?.string().orEmpty()
+            }
+        }.getOrDefault(0 to "")
+    }
+
+    private fun getRest(accessToken: String, endpoint: String): Pair<Int, String> {
+        return runCatching {
+            val req = Request.Builder()
+                .url("$BASE_URL$endpoint")
+                .header("apikey", API_KEY)
+                .header("Authorization", "Bearer $accessToken")
+                .header("Accept", "application/json")
+                .get()
                 .build()
             NetworkClient.httpClient.newCall(req).execute().use { resp ->
                 resp.code to resp.body?.string().orEmpty()
