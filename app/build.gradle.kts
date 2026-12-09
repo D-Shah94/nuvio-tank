@@ -38,13 +38,11 @@ android {
         versionName = "0.7.5"
         multiDexEnabled = true
 
-
         val ytClientId = (System.getenv("YT_OAUTH_CLIENT_ID") ?: "").replace("\"", "\\\"")
         val ytClientSecret = (System.getenv("YT_OAUTH_CLIENT_SECRET") ?: "").replace("\"", "\\\"")
         buildConfigField("String", "YT_OAUTH_CLIENT_ID", "\"$ytClientId\"")
         buildConfigField("String", "YT_OAUTH_CLIENT_SECRET", "\"$ytClientSecret\"")
     }
-}
 
     // Outputs a compact 32-bit armeabi-v7a APK specifically for Fire TV Stick (LY73PR)
     // plus a 64-bit arm64-v8a APK for modern Android phones
