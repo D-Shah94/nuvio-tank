@@ -2751,8 +2751,9 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
             var resolved = YouTubeStreamPrefetcher.getOrResolve(this@PlayerActivity, video.videoId)
             if (resolved.streams.isEmpty()) {
                 // One automatic fresh native retry on transient extraction hiccups
-                resolved = YouTubeEngine.resolveVideo(this@PlayerActivity, video.videoId)
+                resolved = YouTubeEngine.resolvePlayback(this@PlayerActivity, video.videoId)
             }
+
             if (resolved.streams.isEmpty()) {
                 ytLoadingOverlay.visibility = View.GONE
                 UiHelpers.showQuickToast(this@PlayerActivity, "Could not load video: ${resolved.error ?: "unavailable"}", long = true)
