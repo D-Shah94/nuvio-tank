@@ -9,11 +9,13 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.URLEncoder
 
 data class YouTubeDeviceAuthStart(
     val deviceCode: String,
     val userCode: String,
     val verificationUrl: String,
+    val verificationUrlComplete: String = verificationUrl,
     val intervalSec: Int = 5,
     val expiresInSec: Int = 1800,
     val error: String? = null
@@ -35,8 +37,12 @@ object YouTubeAuthEngine {
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
 
     suspend fun startDeviceLogin(context: Context): YouTubeDeviceAuthStart = withContext(Dispatchers.IO) {
+        startDeviceLoginSync(context)
+    }
+
+    fun startDeviceLoginSync(context: Context): YouTubeDeviceAuthStart {
         val creds = TankStorage.getYouTubeOAuthCreds(context)
-            ?: return@withContext YouTubeDeviceAuthStart(
+            ?: return YouTubeDeviceAuthStart(
                 deviceCode = "",
                 userCode = "",
                 verificationUrl = "",
@@ -53,7 +59,7 @@ object YouTubeAuthEngine {
             .post(body)
             .build()
 
-        runCatching {
+        return runCatching {
             NetworkClient.httpClient.newCall(req).execute().use { resp ->
                 val raw = resp.body?.string().orEmpty()
                 val json = runCatching { JSONObject(raw) }.getOrNull()
@@ -62,10 +68,18 @@ object YouTubeAuthEngine {
                         ?: "HTTP ${resp.code}"
                     return@use YouTubeDeviceAuthStart("", "", "", error = "Google OAuth error: $err")
                 }
+                val userCode = json.getString("user_code")
+                val baseUrl = json.optString("verification_url", "https://www.google.com/device")
+                val completeUrl = json.optString("verification_url_complete", "").takeIf { it.startsWith("http", true) }
+                    ?: run {
+                        val sep = if (baseUrl.contains("?")) "&" else "?"
+                        "$baseUrl${sep}user_code=${URLEncoder.encode(userCode, "UTF-8")}"
+                    }
                 YouTubeDeviceAuthStart(
                     deviceCode = json.getString("device_code"),
-                    userCode = json.getString("user_code"),
-                    verificationUrl = json.optString("verification_url", "https://www.google.com/device"),
+                    userCode = userCode,
+                    verificationUrl = baseUrl,
+                    verificationUrlComplete = completeUrl,
                     intervalSec = json.optInt("interval", 5).coerceAtLeast(3),
                     expiresInSec = json.optInt("expires_in", 1800)
                 )
@@ -80,8 +94,16 @@ object YouTubeAuthEngine {
         deviceCode: String,
         currentIntervalSec: Int
     ): YouTubePollResult = withContext(Dispatchers.IO) {
+        pollDeviceLoginSync(context, deviceCode, currentIntervalSec)
+    }
+
+    fun pollDeviceLoginSync(
+        context: Context,
+        deviceCode: String,
+        currentIntervalSec: Int
+    ): YouTubePollResult {
         val creds = TankStorage.getYouTubeOAuthCreds(context)
-            ?: return@withContext YouTubePollResult.Failed("Missing Google TV OAuth credentials")
+            ?: return YouTubePollResult.Failed("Missing Google TV OAuth credentials")
 
         val body = FormBody.Builder()
             .add("client_id", creds.clientId)
@@ -92,7 +114,7 @@ object YouTubeAuthEngine {
 
         val req = Request.Builder().url(TOKEN_URL).post(body).build()
 
-        runCatching {
+        return runCatching {
             NetworkClient.httpClient.newCall(req).execute().use { resp ->
                 val raw = resp.body?.string().orEmpty()
                 val json = runCatching { JSONObject(raw) }.getOrNull()

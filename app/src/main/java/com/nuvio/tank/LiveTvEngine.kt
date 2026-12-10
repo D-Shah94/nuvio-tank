@@ -20,6 +20,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import java.util.zip.GZIPInputStream
+import java.util.zip.ZipInputStream
 
 data class LiveChannel(
     val name: String,
@@ -212,10 +213,24 @@ object LiveTvEngine {
                     }
                     val rawBody = resp.body?.byteStream() ?: return@use
                     val buffered = BufferedInputStream(rawBody, 16 * 1024)
-                    val inputStream: InputStream = if (isGzipStream(buffered, epgUrl, resp.header("Content-Type"))) {
-                        GZIPInputStream(buffered, 16 * 1024)
-                    } else {
-                        buffered
+                    val inputStream: InputStream = when {
+                        isGzipStream(buffered, epgUrl, resp.header("Content-Type")) -> {
+                            GZIPInputStream(buffered, 16 * 1024)
+                        }
+                        isZipStream(buffered, epgUrl, resp.header("Content-Type")) -> {
+                            val zis = ZipInputStream(buffered)
+                            var entry = zis.nextEntry
+                            while (entry != null && (entry.isDirectory || (!entry.name.endsWith(".xml", true) && !entry.name.endsWith(".xmltv", true)))) {
+                                entry = zis.nextEntry
+                            }
+                            if (entry == null) {
+                                lastError = "ZIP archive contained no .xml EPG file"
+                                zis.close()
+                                return@use
+                            }
+                            zis
+                        }
+                        else -> buffered
                     }
 
                     inputStream.use { xmlStream ->
@@ -324,6 +339,16 @@ object LiveTvEngine {
         if (b0 == 0x1f && b1 == 0x8b) return true
         val ct = contentType.orEmpty().lowercase()
         return url.lowercase().endsWith(".gz") || ct.contains("gzip")
+    }
+
+    private fun isZipStream(stream: BufferedInputStream, url: String, contentType: String?): Boolean {
+        stream.mark(4)
+        val b0 = stream.read()
+        val b1 = stream.read()
+        stream.reset()
+        if (b0 == 0x50 && b1 == 0x4b) return true // PKZIP header
+        val ct = contentType.orEmpty().lowercase()
+        return url.lowercase().endsWith(".zip") || ct.contains("application/zip")
     }
 
     private fun parseXmltvTimeMs(raw: String?): Long {

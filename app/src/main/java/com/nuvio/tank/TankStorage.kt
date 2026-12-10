@@ -167,6 +167,8 @@ data class TankSettings(
     val subtitleEdgeStyle: Int = 0,
     val subtitleBold: Boolean = true,
     val subtitleBottomMarginLevel: Int = 1,
+    val subtitleBottomPercent: Int = 8,
+    val audioOffsetMs: Int = 0,
     val nightMode: Boolean = false,
     val aspectMode: Int = 0,
     val appVolumePercent: Int = 100,
@@ -183,6 +185,7 @@ data class TankSettings(
     val dohProvider: String = "system",
     val customSubtitleFont: String = "",
     val accentColor: String = "cyan",
+    val autoCollapseSidebar: Boolean = true,
     val showHeroOnHome: Boolean = true,
     val showContinueWatchingOnHome: Boolean = true,
     val showCollectionsOnHome: Boolean = true,
@@ -194,6 +197,7 @@ data class TankSettings(
     val hiddenHomeCatalogKeys: Set<String> = emptySet(),
     val showLiveTvTab: Boolean = true,
     val hide4kLiveChannels: Boolean = false,
+    val hiddenLiveQualityTags: Set<String> = emptySet(),
     val showStreamInfoOnStart: Boolean = true
 )
 
@@ -1685,6 +1689,21 @@ object TankStorage {
         synchronized(storageLock) {
             cachedSettings?.let { return it }
             val p = prefs(context)
+            val legacyMarginLvl = p.getInt("set_sub_margin", 1).coerceIn(0, 2)
+            val defaultSubPct = when (legacyMarginLvl) {
+                0 -> 5
+                2 -> 13
+                else -> 8
+            }
+            val legacyHide4k = p.getBoolean("set_hide_4k_live", false)
+            val qualityTags = if (p.contains("set_hidden_live_quality_tags")) {
+                decodeStringSet(p.getString("set_hidden_live_quality_tags", null))
+            } else if (legacyHide4k) {
+                // Auto-migrate legacy 4K toggle without auto-hiding 8K (since some providers label 1080p as 8K)
+                setOf("4K", "UHD", "HDR", "HEVC10")
+            } else {
+                emptySet()
+            }
             val loaded = TankSettings(
                 useExternalPlayer = p.getBoolean("set_ext_player", false),
                 hardwareAwareSort = p.getBoolean("set_hw_sort", true),
@@ -1693,7 +1712,9 @@ object TankStorage {
                 subtitleYellow = p.getBoolean("set_sub_yellow", false),
                 subtitleEdgeStyle = p.getInt("set_sub_edge", 0),
                 subtitleBold = p.getBoolean("set_sub_bold", true),
-                subtitleBottomMarginLevel = p.getInt("set_sub_margin", 1).coerceIn(0, 2),
+                subtitleBottomMarginLevel = legacyMarginLvl,
+                subtitleBottomPercent = p.getInt("set_sub_bottom_pct", defaultSubPct).coerceIn(2, 30),
+                audioOffsetMs = p.getInt("set_audio_offset_ms", 0).coerceIn(-1000, 1000),
                 nightMode = p.getBoolean("set_night_mode", false),
                 aspectMode = p.getInt("set_aspect_mode", 0),
                 appVolumePercent = p.getInt("set_app_vol", 100).coerceIn(0, 200),
@@ -1710,6 +1731,7 @@ object TankStorage {
                 dohProvider = p.getString("set_doh_provider", "system") ?: "system",
                 customSubtitleFont = p.getString("set_custom_font", "") ?: "",
                 accentColor = p.getString("set_accent_color", "cyan") ?: "cyan",
+                autoCollapseSidebar = p.getBoolean("set_auto_collapse_rail", true),
                 showHeroOnHome = p.getBoolean("set_home_hero", true),
                 showContinueWatchingOnHome = p.getBoolean("set_home_cw", true),
                 showCollectionsOnHome = p.getBoolean("set_home_collections", true),
@@ -1720,7 +1742,8 @@ object TankStorage {
                 hideUnreleasedOnHome = p.getBoolean("set_home_hide_unreleased", false),
                 hiddenHomeCatalogKeys = decodeStringSet(p.getString("set_hidden_home_cats", null)),
                 showLiveTvTab = p.getBoolean("set_show_livetv", true),
-                hide4kLiveChannels = p.getBoolean("set_hide_4k_live", false),
+                hide4kLiveChannels = qualityTags.isNotEmpty(),
+                hiddenLiveQualityTags = qualityTags,
                 showStreamInfoOnStart = p.getBoolean("set_stream_info_banner", true)
             )
             cachedSettings = loaded
@@ -1741,6 +1764,8 @@ object TankStorage {
                 .putInt("set_sub_edge", next.subtitleEdgeStyle)
                 .putBoolean("set_sub_bold", next.subtitleBold)
                 .putInt("set_sub_margin", next.subtitleBottomMarginLevel.coerceIn(0, 2))
+                .putInt("set_sub_bottom_pct", next.subtitleBottomPercent.coerceIn(2, 30))
+                .putInt("set_audio_offset_ms", next.audioOffsetMs.coerceIn(-1000, 1000))
                 .putBoolean("set_night_mode", next.nightMode)
                 .putInt("set_aspect_mode", next.aspectMode)
                 .putInt("set_app_vol", next.appVolumePercent.coerceIn(0, 200))
@@ -1757,6 +1782,7 @@ object TankStorage {
                 .putString("set_doh_provider", next.dohProvider)
                 .putString("set_custom_font", next.customSubtitleFont)
                 .putString("set_accent_color", next.accentColor)
+                .putBoolean("set_auto_collapse_rail", next.autoCollapseSidebar)
                 .putBoolean("set_home_hero", next.showHeroOnHome)
                 .putBoolean("set_home_cw", next.showContinueWatchingOnHome)
                 .putBoolean("set_home_collections", next.showCollectionsOnHome)
@@ -1767,7 +1793,8 @@ object TankStorage {
                 .putBoolean("set_home_hide_unreleased", next.hideUnreleasedOnHome)
                 .putString("set_hidden_home_cats", encodeStringSet(next.hiddenHomeCatalogKeys))
                 .putBoolean("set_show_livetv", next.showLiveTvTab)
-                .putBoolean("set_hide_4k_live", next.hide4kLiveChannels)
+                .putBoolean("set_hide_4k_live", next.hiddenLiveQualityTags.isNotEmpty())
+                .putString("set_hidden_live_quality_tags", encodeStringSet(next.hiddenLiveQualityTags))
                 .putBoolean("set_stream_info_banner", next.showStreamInfoOnStart)
                 .apply()
             return next
@@ -1781,7 +1808,7 @@ object TankStorage {
         val s = getSettings(context)
         val collectionsArr = serializeCollectionsCompact(getCollections(context))
         val root = JSONObject()
-            .put("version", 10)
+            .put("version", 11)
             .put("m3uUrl", getM3uUrl(context))
             .put("epgUrl", getEpgUrl(context))
             .put("tmdbApiKey", getTmdbApiKey(context))
@@ -1804,6 +1831,7 @@ object TankStorage {
         }
 
         val hiddenCatsArr = JSONArray().apply { s.hiddenHomeCatalogKeys.forEach { put(it) } }
+        val hiddenQualArr = JSONArray().apply { s.hiddenLiveQualityTags.forEach { put(it) } }
         root.put(
             "settings",
             JSONObject()
@@ -1815,6 +1843,8 @@ object TankStorage {
                 .put("subtitleEdgeStyle", s.subtitleEdgeStyle)
                 .put("subtitleBold", s.subtitleBold)
                 .put("subtitleBottomMarginLevel", s.subtitleBottomMarginLevel)
+                .put("subtitleBottomPercent", s.subtitleBottomPercent)
+                .put("audioOffsetMs", s.audioOffsetMs)
                 .put("nightMode", s.nightMode)
                 .put("aspectMode", s.aspectMode)
                 .put("appVolumePercent", s.appVolumePercent)
@@ -1831,6 +1861,7 @@ object TankStorage {
                 .put("dohProvider", s.dohProvider)
                 .put("customSubtitleFont", s.customSubtitleFont)
                 .put("accentColor", s.accentColor)
+                .put("autoCollapseSidebar", s.autoCollapseSidebar)
                 .put("showHeroOnHome", s.showHeroOnHome)
                 .put("showContinueWatchingOnHome", s.showContinueWatchingOnHome)
                 .put("showCollectionsOnHome", s.showCollectionsOnHome)
@@ -1841,7 +1872,8 @@ object TankStorage {
                 .put("hideUnreleasedOnHome", s.hideUnreleasedOnHome)
                 .put("hiddenHomeCatalogKeys", hiddenCatsArr)
                 .put("showLiveTvTab", s.showLiveTvTab)
-                .put("hide4kLiveChannels", s.hide4kLiveChannels)
+                .put("hide4kLiveChannels", s.hiddenLiveQualityTags.isNotEmpty())
+                .put("hiddenLiveQualityTags", hiddenQualArr)
                 .put("showStreamInfoOnStart", s.showStreamInfoOnStart)
         )
         val plain = root.toString(2)
@@ -1902,7 +1934,17 @@ object TankStorage {
                         }
                     }
                 }
+                val hiddenQualSet = s.optJSONArray("hiddenLiveQualityTags")?.let { arr ->
+                    buildSet {
+                        for (i in 0 until arr.length()) {
+                            arr.optString(i).takeIf { it.isNotBlank() }?.let { add(it) }
+                        }
+                    }
+                } ?: if (s.has("hide4kLiveChannels") && s.optBoolean("hide4kLiveChannels", false)) {
+                    setOf("4K", "UHD", "HDR", "HEVC10")
+                } else null
                 val updated = updateSettings(context) { cur ->
+                    val nextQualTags = hiddenQualSet ?: cur.hiddenLiveQualityTags
                     cur.copy(
                         useExternalPlayer = s.optBoolean("useExternalPlayer", cur.useExternalPlayer),
                         hardwareAwareSort = s.optBoolean("hardwareAwareSort", cur.hardwareAwareSort),
@@ -1912,6 +1954,8 @@ object TankStorage {
                         subtitleEdgeStyle = s.optInt("subtitleEdgeStyle", cur.subtitleEdgeStyle),
                         subtitleBold = s.optBoolean("subtitleBold", cur.subtitleBold),
                         subtitleBottomMarginLevel = s.optInt("subtitleBottomMarginLevel", cur.subtitleBottomMarginLevel),
+                        subtitleBottomPercent = s.optInt("subtitleBottomPercent", cur.subtitleBottomPercent).coerceIn(2, 30),
+                        audioOffsetMs = s.optInt("audioOffsetMs", cur.audioOffsetMs).coerceIn(-1000, 1000),
                         nightMode = s.optBoolean("nightMode", cur.nightMode),
                         aspectMode = s.optInt("aspectMode", cur.aspectMode),
                         appVolumePercent = s.optInt("appVolumePercent", cur.appVolumePercent),
@@ -1928,6 +1972,7 @@ object TankStorage {
                         dohProvider = s.optString("dohProvider", cur.dohProvider),
                         customSubtitleFont = s.optString("customSubtitleFont", cur.customSubtitleFont),
                         accentColor = s.optString("accentColor", cur.accentColor),
+                        autoCollapseSidebar = s.optBoolean("autoCollapseSidebar", cur.autoCollapseSidebar),
                         showHeroOnHome = s.optBoolean("showHeroOnHome", cur.showHeroOnHome),
                         showContinueWatchingOnHome = s.optBoolean("showContinueWatchingOnHome", cur.showContinueWatchingOnHome),
                         showCollectionsOnHome = s.optBoolean("showCollectionsOnHome", cur.showCollectionsOnHome),
@@ -1938,7 +1983,8 @@ object TankStorage {
                         hideUnreleasedOnHome = s.optBoolean("hideUnreleasedOnHome", cur.hideUnreleasedOnHome),
                         hiddenHomeCatalogKeys = hiddenSet ?: cur.hiddenHomeCatalogKeys,
                         showLiveTvTab = s.optBoolean("showLiveTvTab", cur.showLiveTvTab),
-                        hide4kLiveChannels = s.optBoolean("hide4kLiveChannels", cur.hide4kLiveChannels),
+                        hide4kLiveChannels = nextQualTags.isNotEmpty(),
+                        hiddenLiveQualityTags = nextQualTags,
                         showStreamInfoOnStart = s.optBoolean("showStreamInfoOnStart", cur.showStreamInfoOnStart)
                     )
                 }

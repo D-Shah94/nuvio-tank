@@ -24,6 +24,24 @@ object MediaClassifier {
         RegexOption.IGNORE_CASE
     )
 
+    val LIVE_QUALITY_FILTER_OPTIONS: List<Pair<String, String>> = listOf(
+        "4K" to "4K / 2160p",
+        "8K" to "8K / 4320p (Opt-in — some providers label 1080p as 8K)",
+        "UHD" to "UHD / FUHD",
+        "HDR" to "HDR / HDR10 / Dolby Vision",
+        "HEVC10" to "HEVC 10-bit / H.265 10-bit",
+        "RAW" to "RAW / High-Bitrate Uncompressed"
+    )
+
+    private val LIVE_TAG_REGEXES: Map<String, Regex> = mapOf(
+        "4K" to Regex("\\b(4K|2160P)\\b", RegexOption.IGNORE_CASE),
+        "8K" to Regex("\\b(8K|4320P)\\b", RegexOption.IGNORE_CASE),
+        "UHD" to Regex("\\b(UHD|FUHD)\\b", RegexOption.IGNORE_CASE),
+        "HDR" to Regex("\\b(HDR10\\+?|HDR|DOLBY\\s*VISION|DOVI)\\b", RegexOption.IGNORE_CASE),
+        "HEVC10" to Regex("\\b(HEVC\\s*10|H\\.?265\\s*10|10-?BIT)\\b", RegexOption.IGNORE_CASE),
+        "RAW" to Regex("\\b(RAW)\\b", RegexOption.IGNORE_CASE)
+    )
+
     /**
      * Returns true for episodic content types ("series" and "anime") or any title with parsed episodes.
      */
@@ -89,6 +107,26 @@ object MediaClassifier {
         return uhdRegex.containsMatchIn(channelName) ||
             (groupTitle != null && uhdRegex.containsMatchIn(groupTitle)) ||
             uhdRegex.containsMatchIn(url)
+    }
+
+    /** Granular tag filter so users can pick exactly which tags (4K, 8K, UHD, HDR, HEVC10, RAW) to hide. */
+    fun matchesHiddenLiveQualityTags(
+        channelName: String,
+        groupTitle: String? = null,
+        url: String = "",
+        hiddenTags: Set<String>
+    ): Boolean {
+        if (hiddenTags.isEmpty()) return false
+        for (tag in hiddenTags) {
+            val rx = LIVE_TAG_REGEXES[tag.uppercase()] ?: continue
+            if (rx.containsMatchIn(channelName) ||
+                (groupTitle != null && rx.containsMatchIn(groupTitle)) ||
+                rx.containsMatchIn(url)
+            ) {
+                return true
+            }
+        }
+        return false
     }
 
     /** Translates Media3 hardware decoder init failures into actionable Fire TV Stick guidance. */

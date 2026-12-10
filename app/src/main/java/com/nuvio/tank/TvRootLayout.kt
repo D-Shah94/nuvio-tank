@@ -3,6 +3,7 @@ package com.nuvio.tank
 import android.content.Context
 import android.util.AttributeSet
 import android.view.FocusFinder
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.LinearLayout
@@ -11,9 +12,9 @@ import android.widget.LinearLayout
  * TV-safe horizontal root layout coordinating the left navigation rail (`railContainer`)
  * and right content pane (`contentContainer`).
  *
- * Keeps `railContainer` set to `FOCUS_BLOCK_DESCENDANTS` while the user is browsing
- * `contentContainer`, making it impossible for fast-hold DPAD_DOWN, Settings ScrollView
- * edges, or RecyclerView ViewHolder recycling to accidentally leak focus into the sidebar.
+ * Keeps `railContainer` strictly non-focusable (`isFocusable = false` + `FOCUS_BLOCK_DESCENDANTS`)
+ * while the user is browsing `contentContainer`, making it impossible for fast-hold DPAD_DOWN,
+ * pagination updates, Settings ScrollView edges, or ViewHolder detachment to leak focus into the sidebar.
  *
  * The sidebar is unlocked ONLY on explicit DPAD_LEFT from the left edge of `contentContainer`
  * or when `focusSidebar()` is called (e.g. via KEYCODE_BACK).
@@ -25,6 +26,12 @@ class TvRootLayout @JvmOverloads constructor(
 ) : LinearLayout(context, attrs, defStyleAttr) {
 
     var railContainer: ViewGroup? = null
+        set(value) {
+            field = value
+            value?.isFocusable = false
+            value?.isFocusableInTouchMode = false
+        }
+
     var contentContainer: ViewGroup? = null
 
     /** Returns the active sidebar button to focus when intentionally entering the rail. */
@@ -33,18 +40,39 @@ class TvRootLayout @JvmOverloads constructor(
     /** Returns the preferred top-level focus target when entering `contentContainer` via DPAD_RIGHT. */
     var resolveContentEntryTarget: (() -> View?)? = null
 
-    fun lockSidebar() {
-        val rail = railContainer ?: return
-        if (rail.descendantFocusability != ViewGroup.FOCUS_BLOCK_DESCENDANTS) {
-            rail.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+    /** Called whenever focus state switches between expanded sidebar (`true`) and content (`false`). */
+    var onSidebarFocusStateChanged: ((expanded: Boolean) -> Unit)? = null
+
+    private var sidebarLocked: Boolean = false
+    private var lastReportedExpanded: Boolean? = null
+
+    private fun notifyExpandedState(expanded: Boolean) {
+        if (lastReportedExpanded != expanded) {
+            lastReportedExpanded = expanded
+            onSidebarFocusStateChanged?.invoke(expanded)
         }
     }
 
-    fun unlockSidebar() {
+    fun lockSidebar() {
+        sidebarLocked = true
         val rail = railContainer ?: return
+        rail.isFocusable = false
+        rail.isFocusableInTouchMode = false
+        if (rail.descendantFocusability != ViewGroup.FOCUS_BLOCK_DESCENDANTS) {
+            rail.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+        }
+        notifyExpandedState(false)
+    }
+
+    fun unlockSidebar() {
+        sidebarLocked = false
+        val rail = railContainer ?: return
+        rail.isFocusable = false
+        rail.isFocusableInTouchMode = false
         if (rail.descendantFocusability != ViewGroup.FOCUS_AFTER_DESCENDANTS) {
             rail.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
         }
+        notifyExpandedState(true)
     }
 
     fun unlockAndGetSidebarTarget(explicitTarget: View? = null): View? {
@@ -65,6 +93,8 @@ class TvRootLayout @JvmOverloads constructor(
         if (direct != null && direct.requestFocus()) return true
         val entry = resolveContentEntryTarget?.invoke()?.takeIf { it.isShown && it.isFocusable }
         if (entry != null && entry.requestFocus()) return true
+        val fallback = FocusFinder.getInstance().findNextFocus(content, null, View.FOCUS_DOWN)
+        if (fallback != null && fallback.requestFocus()) return true
         if (content.requestFocus()) return true
         // No focusable child exists yet in content -> keep sidebar accessible
         unlockSidebar()
@@ -91,17 +121,41 @@ class TvRootLayout @JvmOverloads constructor(
         return false
     }
 
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        // Recover focus inside contentContainer if a fast scroll / list refresh temporarily detached focus
+        if (sidebarLocked && event.action == KeyEvent.ACTION_DOWN && findFocus() == null) {
+            when (event.keyCode) {
+                KeyEvent.KEYCODE_DPAD_DOWN,
+                KeyEvent.KEYCODE_DPAD_UP,
+                KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                    if (focusContent()) return true
+                }
+                KeyEvent.KEYCODE_DPAD_LEFT -> {
+                    if (focusSidebar()) return true
+                }
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
     override fun requestChildFocus(child: View?, focused: View?) {
         super.requestChildFocus(child, focused)
         if (isInContent(focused)) {
             lockSidebar()
-        } else if (isInRail(focused)) {
-            unlockSidebar()
+        } else if (focused != null && focused !== railContainer && isInRail(focused) && !sidebarLocked) {
+            notifyExpandedState(true)
         }
     }
 
     override fun focusSearch(focused: View?, direction: Int): View? {
-        if (focused == null) return super.focusSearch(null, direction)
+        if (focused == null) {
+            return if (sidebarLocked) {
+                resolveContentEntryTarget?.invoke()?.takeIf { it.isShown && it.isFocusable }
+                    ?: contentContainer?.let { FocusFinder.getInstance().findNextFocus(it, null, View.FOCUS_DOWN) }
+            } else {
+                super.focusSearch(null, direction)
+            }
+        }
         val rail = railContainer
         val content = contentContainer
 

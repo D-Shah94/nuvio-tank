@@ -93,6 +93,43 @@ class PhoneConfigServer(
             }
         }
 
+        // 4b. Direct Phone-Browser YouTube Device Login (Start + Poll)
+        if (session.method == Method.POST && uri == "/api/yt-auth-start") {
+            val start = YouTubeAuthEngine.startDeviceLoginSync(context)
+            val json = JSONObject()
+                .put("ok", start.error == null && start.deviceCode.isNotBlank())
+                .put("device_code", start.deviceCode)
+                .put("user_code", start.userCode)
+                .put("verification_url", start.verificationUrl)
+                .put("verification_url_complete", start.verificationUrlComplete)
+                .put("interval", start.intervalSec)
+                .put("error", start.error ?: "")
+                .toString()
+            return newFixedLengthResponse(Response.Status.OK, "application/json", json)
+        }
+
+        if (session.method == Method.POST && uri == "/api/yt-auth-poll") {
+            runCatching { session.parseBody(HashMap()) }
+            val devCode = session.parameters["device_code"]?.firstOrNull().orEmpty().trim()
+            val interval = session.parameters["interval"]?.firstOrNull()?.toIntOrNull() ?: 5
+            val res = if (devCode.isBlank()) {
+                YouTubePollResult.Failed("Missing device_code")
+            } else {
+                YouTubeAuthEngine.pollDeviceLoginSync(context, devCode, interval)
+            }
+            val obj = JSONObject()
+            when (res) {
+                is YouTubePollResult.Pending -> obj.put("status", "pending")
+                is YouTubePollResult.SlowDown -> obj.put("status", "slow_down").put("interval", res.nextIntervalSec)
+                is YouTubePollResult.Approved -> {
+                    onConfigChanged()
+                    obj.put("status", "approved")
+                }
+                is YouTubePollResult.Failed -> obj.put("status", "failed").put("error", res.reason)
+            }
+            return newFixedLengthResponse(Response.Status.OK, "application/json", obj.toString())
+        }
+
         // 5. Plain or PIN-Encrypted JSON Backup Download
         if (session.method == Method.GET && uri == "/backup.json") {
             val pin = session.parameters["pin"]?.firstOrNull().orEmpty().trim()
@@ -682,7 +719,7 @@ class PhoneConfigServer(
                 <a class="tab active" href="/">⚙ Setup & Addons</a>
               </div>
               <h2>Nuvio Tank Local Dashboard</h2>
-              <div class="sub">v0.8.2 • LAN Remote, IPTV EPG, Kaptain Collections Import, Subtitle Fonts & File Backup</div>
+              <div class="sub">v0.8.3 • LAN Remote, IPTV EPG, YouTube Sign-In, Kaptain Collections, Subtitle Fonts & File Backup</div>
               ${if (statusMsg.isNotBlank()) "<div class='msg'>${escapeHtml(statusMsg)}</div>" else ""}
 
               <h3>▶ Play on TV Now (Remote Cast)</h3>
@@ -715,24 +752,40 @@ class PhoneConfigServer(
               ${if (epgUrl.isBlank() && detectedEpg.isNotBlank()) "<div class='addon-tags' style='margin-bottom:6px'>Auto-detected from M3U header: ${escapeHtml(detectedEpg)}</div>" else ""}
               <form method="post" style="display:inline-block;width:100%">
                 <input type="hidden" name="action" value="save_epg"/>
-                <input type="text" name="epg_url" value="${escapeHtml(epgUrl)}" placeholder="XMLTV EPG URL: https://.../epg.xml or .xml.gz"/>
+                <input type="text" name="epg_url" value="${escapeHtml(epgUrl)}" placeholder="XMLTV EPG URL: .xml.gz (recommended), .xml, or .zip"/>
+                <div class="status-note" style="margin-top:4px">Tip: Prefer your provider's <code>.xml.gz</code> link (e.g. m3u4u) — ~10× smaller & faster on Fire TV Stick. Plain <code>.xml</code> and <code>.zip</code> are also supported.</div>
                 <div style="margin-top:8px"><button type="submit">Save XMLTV EPG</button></div>
               </form>
               $xtEpgBtn
 
               <h3>3b. YouTube Account (Home, Subscriptions & Watch Later)</h3>
-              <div class="sub" style="margin-bottom:8px">
-                Status: <strong style="color:#00E5FF">${if (ytSession != null) "Signed In" else if (ytCreds != null) "Ready — Tap Sign In YouTube (QR) on TV" else "Not Configured"}</strong>
-              </div>
-              <form method="post" style="margin-bottom:8px">
-                <input type="hidden" name="action" value="save_yt_oauth"/>
-                <input type="text" name="yt_client_id" value="" placeholder="Optional override: Google TV OAuth Client ID (leave blank for built-in)" style="margin-bottom:8px"/>
-                <input type="password" name="yt_client_secret" value="" placeholder="Optional override: Google TV OAuth Client Secret"/>
-                <div style="margin-top:8px;display:flex;gap:8px">
-                  <button type="submit">Save Custom OAuth Keys</button>
+              <div class="card" style="flex-direction:column;align-items:stretch">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+                  <div>
+                    <div class="addon-title">Status: <span style="color:#00E5FF">${if (ytSession != null) "✓ Signed In" else if (ytCreds != null) "Ready to Sign In" else "OAuth Keys Required"}</span></div>
+                    <div class="status-note" style="margin-top:2px">Link your YouTube account directly from this phone browser (no TV typing needed).</div>
+                  </div>
+                  <div class="row-btns">
+                    ${if (ytCreds != null) """<button type="button" onclick="startYtLogin()">${if (ytSession != null) "Re-Link YouTube" else "Sign In to YouTube Now"}</button>""" else ""}
+                    ${if (ytSession != null) """<form method="post" style="margin:0"><input type="hidden" name="action" value="yt_logout"/><button class="danger small" type="submit">Sign Out</button></form>""" else ""}
+                  </div>
                 </div>
-              </form>
-              ${if (ytSession != null) """<form method="post" style="margin-bottom:10px"><input type="hidden" name="action" value="yt_logout"/><button class="danger small" type="submit">Sign Out YouTube</button></form>""" else ""}
+                <div id="ytAuthBox" style="display:none;margin-top:10px;padding-top:10px;border-top:1px solid #262B3E">
+                  <div class="addon-tags">Device Code (auto-filled when you tap the link below):</div>
+                  <div id="ytAuthCode" style="font-family:monospace;font-size:22px;font-weight:700;letter-spacing:2px;margin:4px 0 8px;color:#fff"></div>
+                  <a id="ytAuthLink" class="btn" href="#" target="_blank" rel="noopener">Open Google Sign-In (Auto-Fill Code) ↗</a>
+                  <div id="ytAuthStatus" class="status-note"></div>
+                </div>
+              </div>
+              <details style="margin:6px 0 12px;color:#9DA5B8;font-size:13px">
+                <summary style="cursor:pointer;padding:6px 0">Advanced: Custom Google TV OAuth Keys (Optional — built-in keys already active)</summary>
+                <form method="post" style="margin-top:8px">
+                  <input type="hidden" name="action" value="save_yt_oauth"/>
+                  <input type="text" name="yt_client_id" value="" placeholder="Optional override: Google TV OAuth Client ID" style="margin-bottom:8px"/>
+                  <input type="password" name="yt_client_secret" value="" placeholder="Optional override: Google TV OAuth Client Secret"/>
+                  <div style="margin-top:8px"><button class="secondary small" type="submit">Save Custom OAuth Keys</button></div>
+                </form>
+              </details>
 
               <h3>4. Custom Subtitle Fonts (.ttf / .otf — e.g. Lexend Deca)</h3>
               <form method="post" enctype="multipart/form-data" style="display:flex;gap:8px;margin-bottom:10px">
@@ -797,6 +850,68 @@ class PhoneConfigServer(
               </div>
 
               <script>
+                let ytPollTimer = null;
+                async function startYtLogin() {
+                  if (ytPollTimer) clearTimeout(ytPollTimer);
+                  const box = document.getElementById('ytAuthBox');
+                  const codeEl = document.getElementById('ytAuthCode');
+                  const linkEl = document.getElementById('ytAuthLink');
+                  const stEl = document.getElementById('ytAuthStatus');
+                  box.style.display = 'block';
+                  codeEl.textContent = '...';
+                  linkEl.style.display = 'none';
+                  stEl.style.color = '#00E5FF';
+                  stEl.textContent = 'Requesting Google TV device code...';
+                  try {
+                    const res = await fetch('/api/yt-auth-start', { method: 'POST' });
+                    const data = await res.json();
+                    if (!data.ok) {
+                      stEl.style.color = '#FECACA';
+                      stEl.textContent = data.error || 'Could not start YouTube sign-in.';
+                      return;
+                    }
+                    codeEl.textContent = data.user_code;
+                    linkEl.href = data.verification_url_complete || data.verification_url;
+                    linkEl.style.display = 'inline-block';
+                    stEl.style.color = '#9DA5B8';
+                    stEl.textContent = 'Tap the button above to approve on Google, then return here...';
+                    let intervalSec = Math.max(3, data.interval || 5);
+                    const poll = async () => {
+                      try {
+                        const body = new URLSearchParams();
+                        body.set('device_code', data.device_code);
+                        body.set('interval', String(intervalSec));
+                        const pr = await fetch('/api/yt-auth-poll', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                        body: body.toString() });
+                        const pd = await pr.json();
+                        if (pd.status === 'approved') {
+                          stEl.style.color = '#A7F3D0';
+                          stEl.textContent = '✓ YouTube connected! Reloading dashboard...';
+                          setTimeout(() => window.location.reload(), 900);
+                          return;
+                        }
+                        if (pd.status === 'slow_down' && pd.interval) {
+                          intervalSec = Math.max(5, pd.interval);
+                        } else if (pd.status === 'failed') {
+                          stEl.style.color = '#FECACA';
+                          stEl.textContent = pd.error || 'YouTube sign-in failed.';
+                          return;
+                        }
+                        ytPollTimer = setTimeout(poll, intervalSec * 1000);
+                      } catch (e) {
+                        stEl.style.color = '#FECACA';
+                        stEl.textContent = 'Poll error: ' + e.message;
+                      }
+                    };
+                    ytPollTimer = setTimeout(poll, intervalSec * 1000);
+                  } catch (e) {
+                    stEl.style.color = '#FECACA';
+                    stEl.textContent = 'Error: ' + e.message;
+                  }
+                }
+
                 async function uploadBackup() {
                   const fileInput = document.getElementById('backupFile');
                   const pinInput = document.getElementById('restorePin');

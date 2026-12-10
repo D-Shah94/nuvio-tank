@@ -53,16 +53,16 @@ import java.util.TimeZone
 
 class MainActivity : AppCompatActivity() {
 
-    private enum class Section(val label: String) {
-        HOME("Home"),
-        MOVIES("Movies"),
-        SERIES("Series"),
-        SEARCH("Search"),
-        LIVE_TV("Live TV"),
-        YOUTUBE("YouTube"),
-        CALENDAR("Calendar"),
-        LIBRARY("Library"),
-        SETTINGS("Settings")
+    private enum class Section(val icon: String, val label: String) {
+        HOME("🏠", "Home"),
+        MOVIES("🎬", "Movies"),
+        SERIES("📺", "Series"),
+        SEARCH("🔍", "Search"),
+        LIVE_TV("📡", "Live TV"),
+        YOUTUBE("▶", "YouTube"),
+        CALENDAR("📅", "Calendar"),
+        LIBRARY("★", "Library"),
+        SETTINGS("⚙", "Settings")
     }
 
     private enum class SettingsPage(val title: String, val subtitle: String) {
@@ -92,12 +92,15 @@ class MainActivity : AppCompatActivity() {
     private var cachedLanQrBitmap: Bitmap? = null
 
     private val navButtons = mutableMapOf<Section, Button>()
+    private val railGroupHeaders = mutableListOf<TextView>()
+    private var railExpanded = true
     private lateinit var rootLayout: TvRootLayout
     private lateinit var railScroll: ScrollView
     private lateinit var brandTv: TextView
     private lateinit var contentHost: FrameLayout
     private lateinit var clockProfileTv: TextView
     private var currentSectionEntryTarget: (() -> View?)? = null
+    private var liveFastJumpAction: ((Int) -> Unit)? = null
 
     // Non-destructive Home refresh tracking
     private var hasCompletedInitialResume = false
@@ -131,8 +134,10 @@ class MainActivity : AppCompatActivity() {
         railScroll = ScrollView(this).apply {
             setBackgroundColor(ThemeColors.BG_RAIL)
             isVerticalScrollBarEnabled = false
+            isFocusable = false
+            isFocusableInTouchMode = false
             layoutParams = LinearLayout.LayoutParams(
-                UiHelpers.dp(context, 174),
+                UiHelpers.dp(context, 178),
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
         }
@@ -152,7 +157,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(UiHelpers.dp(context, 8), 0, 0, UiHelpers.dp(context, 2))
         }
         clockProfileTv = TextView(this).apply {
-            text = "v0.8.2"
+            text = "v0.8.3"
             setTextColor(ThemeColors.TEXT_SECONDARY)
             textSize = 10.5f
             maxLines = 1
@@ -163,20 +168,23 @@ class MainActivity : AppCompatActivity() {
         rail.addView(clockProfileTv)
 
         fun addRailGroup(label: String, sections: List<Section>) {
-            rail.addView(TextView(this).apply {
+            val hdr = TextView(this).apply {
                 text = label
                 setTextColor(ThemeColors.TEXT_MUTED)
                 textSize = 9.5f
                 typeface = Typeface.DEFAULT_BOLD
                 setPadding(UiHelpers.dp(context, 9), UiHelpers.dp(context, 6), 0, UiHelpers.dp(context, 3))
-            })
+            }
+            railGroupHeaders.add(hdr)
+            rail.addView(hdr)
             sections.forEach { section ->
                 val btn = Button(this).apply {
-                    text = section.label
+                    text = "${section.icon}  ${section.label}"
                     isAllCaps = false
                     gravity = Gravity.START or Gravity.CENTER_VERTICAL
                     setTextColor(ThemeColors.TEXT_PRIMARY)
                     textSize = 12.5f
+                    maxLines = 1
                     isFocusable = true
                     val h = UiHelpers.dp(context, 10)
                     val v = UiHelpers.dp(context, 6)
@@ -221,6 +229,7 @@ class MainActivity : AppCompatActivity() {
         rootLayout.contentContainer = contentHost
         rootLayout.resolveSidebarTarget = { navButtons[activeSection] }
         rootLayout.resolveContentEntryTarget = { currentSectionEntryTarget?.invoke() }
+        rootLayout.onSidebarFocusStateChanged = { expanded -> applyRailExpandedState(expanded) }
         setContentView(rootLayout)
 
         ContextCompat.registerReceiver(
@@ -321,6 +330,16 @@ class MainActivity : AppCompatActivity() {
                 return true
             }
         }
+        if (activeSection == Section.LIVE_TV && !isInSidebar(currentFocus)) {
+            if (keyCode == KeyEvent.KEYCODE_MEDIA_FAST_FORWARD) {
+                liveFastJumpAction?.invoke(+25)
+                return true
+            }
+            if (keyCode == KeyEvent.KEYCODE_MEDIA_REWIND) {
+                liveFastJumpAction?.invoke(-25)
+                return true
+            }
+        }
         if (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
             val delta = if (keyCode == KeyEvent.KEYCODE_VOLUME_UP) 5 else -5
             val updated = TankStorage.updateSettings(this) {
@@ -376,7 +395,28 @@ class MainActivity : AppCompatActivity() {
         val time = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
         val acc = TankStorage.getAccountSession(this)
         val profName = acc?.profiles?.firstOrNull { it.profileIndex == acc.activeProfileIndex }?.name
-        clockProfileTv.text = if (!profName.isNullOrBlank()) "$time  •  $profName" else "$time  •  v0.8.2"
+        clockProfileTv.text = if (!profName.isNullOrBlank()) "$time  •  $profName" else "$time  •  v0.8.3"
+    }
+
+    private fun applyRailExpandedState(expanded: Boolean) {
+        val shouldExpand = expanded || !TankStorage.getSettings(this).autoCollapseSidebar
+        if (railExpanded == shouldExpand) return
+        railExpanded = shouldExpand
+        val targetW = if (shouldExpand) UiHelpers.dp(this, 178) else UiHelpers.dp(this, 58)
+        railScroll.layoutParams = LinearLayout.LayoutParams(targetW, ViewGroup.LayoutParams.MATCH_PARENT)
+        brandTv.text = if (shouldExpand) "NUVIO TANK" else "NT"
+        brandTv.gravity = if (shouldExpand) Gravity.START else Gravity.CENTER_HORIZONTAL
+        brandTv.setPadding(if (shouldExpand) UiHelpers.dp(this, 8) else 0, 0, 0, UiHelpers.dp(this, 2))
+        clockProfileTv.visibility = if (shouldExpand) View.VISIBLE else View.GONE
+        railGroupHeaders.forEach { it.visibility = if (shouldExpand) View.VISIBLE else View.GONE }
+        navButtons.forEach { (sec, btn) ->
+            btn.text = if (shouldExpand) "${sec.icon}  ${sec.label}" else sec.icon
+            btn.gravity = if (shouldExpand) (Gravity.START or Gravity.CENTER_VERTICAL) else Gravity.CENTER
+            val h = if (shouldExpand) UiHelpers.dp(this, 10) else UiHelpers.dp(this, 2)
+            val v = UiHelpers.dp(this, 6)
+            btn.setPadding(h, v, h, v)
+        }
+        railScroll.requestLayout()
     }
 
     private fun applyLiveTvVisibility() {
@@ -424,6 +464,7 @@ class MainActivity : AppCompatActivity() {
         loadJob?.cancel()
         homeRowsAdapter = null
         focusedCardAction = null
+        liveFastJumpAction = null
         currentSectionEntryTarget = null
         contentHost.removeAllViews()
         when (activeSection) {
@@ -1262,7 +1303,7 @@ class MainActivity : AppCompatActivity() {
         }
         val setupBtn = Button(this).apply {
             id = View.generateViewId()
-            text = "IPTV Setup"
+            text = "IPTV Setup (QR)"
             isAllCaps = false
             setTextColor(ThemeColors.TEXT_PRIMARY)
             textSize = 12f
@@ -1270,7 +1311,7 @@ class MainActivity : AppCompatActivity() {
             val h = UiHelpers.dp(context, 12)
             val v = UiHelpers.dp(context, 6)
             setPadding(h, v, h, v)
-            setOnClickListener { openSettingsPage(SettingsPage.ACCOUNTS) }
+            setOnClickListener { showLocalPhoneDashboardQrDialog(this) }
         }
         headerRow.addView(title)
         headerRow.addView(refreshBtn)
@@ -1422,9 +1463,15 @@ class MainActivity : AppCompatActivity() {
         var displayedCount = 0
         var activeGroup = "All Channels"
         var epgStatusSuffix = ""
-        val hide4k = TankStorage.getSettings(this).hide4kLiveChannels
+        var currentFocusedChannelPos = 0
         lateinit var chAdapter: LiveChannelAdapter
         var refreshLiveListFn: (() -> Unit)? = null
+        lateinit var scrubberPosTv: TextView
+
+        fun updateScrubberPos(pos: Int) {
+            currentFocusedChannelPos = pos.coerceAtLeast(0)
+            scrubberPosTv.text = if (filteredChannels.isEmpty()) "0/0" else "${currentFocusedChannelPos + 1}\n/${filteredChannels.size}"
+        }
 
         fun showLiveChannelActions(ch: LiveChannel, adapterPos: Int) {
             val isFav = ch.channelKey in TankStorage.getFavoriteChannels(this)
@@ -1463,6 +1510,7 @@ class MainActivity : AppCompatActivity() {
             },
             onFocus = { ch, pos ->
                 focusedCardAction = { showLiveChannelActions(ch, pos) }
+                updateScrubberPos(pos)
                 updateEpgStrip(ch)
             },
             onLongClick = { ch, pos -> showLiveChannelActions(ch, pos) }
@@ -1476,10 +1524,79 @@ class MainActivity : AppCompatActivity() {
             isSidebarView = ::isInSidebar
             onLeftEdgeTarget = ::leftEdgeToSidebar
             topFocusTarget = { groupBtn }
+            trapRightEdge = false
             setHasFixedSize(true)
             setItemViewCacheSize(6)
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+                .apply { rightMargin = UiHelpers.dp(context, 8) }
         }
+
+        fun jumpToChannelPos(targetPos: Int, focusChannelRow: Boolean = false) {
+            if (filteredChannels.isEmpty()) return
+            val clamped = targetPos.coerceIn(0, filteredChannels.lastIndex)
+            if (clamped >= displayedCount) {
+                displayedCount = (clamped + 120).coerceAtMost(filteredChannels.size)
+                chAdapter.submit(
+                    filteredChannels.take(displayedCount),
+                    TankStorage.getFavoriteChannels(this)
+                )
+            }
+            liveLm.scrollToPositionWithOffset(clamped, UiHelpers.dp(this, 60))
+            updateScrubberPos(clamped)
+            if (focusChannelRow) {
+                recycler.post {
+                    recycler.findViewHolderForAdapterPosition(clamped)?.itemView?.requestFocus()
+                }
+            }
+        }
+
+        liveFastJumpAction = { delta ->
+            jumpToChannelPos(currentFocusedChannelPos + delta, focusChannelRow = true)
+        }
+
+        // Right-side Fast-Scroll Scrubber Rail (reachable via DPAD_RIGHT; DPAD_LEFT returns straight to channel list)
+        val scrubberCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            background = UiHelpers.roundedBg(context, ThemeColors.BG_SURFACE, ThemeColors.BORDER_NORMAL, strokeDp = 1, radiusDp = 8)
+            val p = UiHelpers.dp(context, 5)
+            setPadding(p, UiHelpers.dp(context, 8), p, UiHelpers.dp(context, 8))
+            layoutParams = LinearLayout.LayoutParams(UiHelpers.dp(context, 58), ViewGroup.LayoutParams.MATCH_PARENT)
+        }
+        scrubberPosTv = TextView(this).apply {
+            text = "0/0"
+            setTextColor(ThemeColors.ACCENT)
+            textSize = 9.5f
+            gravity = Gravity.CENTER
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, 0, 0, UiHelpers.dp(context, 6))
+        }
+        fun makeScrubBtn(label: String, onTap: () -> Unit): Button = Button(this).apply {
+            id = View.generateViewId()
+            text = label
+            isAllCaps = false
+            setTextColor(ThemeColors.TEXT_PRIMARY)
+            textSize = 10.5f
+            gravity = Gravity.CENTER
+            background = UiHelpers.focusableBg(context, radiusDp = 6)
+            nextFocusLeftId = recycler.id
+            setPadding(UiHelpers.dp(context, 2), UiHelpers.dp(context, 6), UiHelpers.dp(context, 2), UiHelpers.dp(context, 6))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+                .apply { bottomMargin = UiHelpers.dp(context, 5) }
+            setOnClickListener { onTap() }
+        }
+        val scrubTopBtn = makeScrubBtn("▲▲\nTop") { jumpToChannelPos(0, focusChannelRow = false) }
+        val scrubUpBtn = makeScrubBtn("▲\n-25") { jumpToChannelPos(currentFocusedChannelPos - 25, focusChannelRow = false) }
+        val scrubDnBtn = makeScrubBtn("▼\n+25") { jumpToChannelPos(currentFocusedChannelPos + 25, focusChannelRow = false) }
+        val scrubEndBtn = makeScrubBtn("▼▼\nEnd") { jumpToChannelPos(filteredChannels.lastIndex, focusChannelRow = false) }
+        scrubTopBtn.nextFocusUpId = filterGoBtn.id
+        scrubberCol.addView(scrubberPosTv)
+        scrubberCol.addView(scrubTopBtn)
+        scrubberCol.addView(scrubUpBtn)
+        scrubberCol.addView(scrubDnBtn)
+        scrubberCol.addView(scrubEndBtn)
+
+        recycler.nextFocusRightId = scrubDnBtn.id
         groupBtn.nextFocusUpId = refreshBtn.id
         groupBtn.nextFocusDownId = recycler.id
         filterInput.nextFocusUpId = refreshBtn.id
@@ -1489,6 +1606,14 @@ class MainActivity : AppCompatActivity() {
         refreshBtn.nextFocusDownId = groupBtn.id
         setupBtn.nextFocusDownId = groupBtn.id
         currentSectionEntryTarget = { if (chAdapter.itemCount > 0) recycler else groupBtn }
+
+        val listRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            isBaselineAligned = false
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        listRow.addView(recycler)
+        listRow.addView(scrubberCol)
 
         recycler.addOnScrollListener(object : RecyclerView.OnScrollListener() {
             override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
@@ -1507,7 +1632,7 @@ class MainActivity : AppCompatActivity() {
         container.addView(filterRow)
         container.addView(epgStrip)
         container.addView(statusTv)
-        container.addView(recycler)
+        container.addView(listRow)
         contentHost.addView(container)
 
         loadJob = scope.launch {
@@ -1516,15 +1641,16 @@ class MainActivity : AppCompatActivity() {
 
             if (rawLoadedChannels.isEmpty()) {
                 statusTv.text = result.errorMessage
-                    ?: "No M3U playlist, Xtream Codes login, or Live TV addon configured yet. Open Settings → Accounts, QR & Addons."
+                    ?: "No M3U playlist, Xtream Codes login, or Live TV addon configured yet. Tap IPTV Setup (QR) above."
                 return@launch
             }
 
             fun rebuildVisibleChannels() {
+                val hiddenQualTags = TankStorage.getSettings(this@MainActivity).hiddenLiveQualityTags
                 val hiddenGroups = TankStorage.getHiddenLiveGroups(this@MainActivity)
                 val hiddenChs = TankStorage.getHiddenLiveChannels(this@MainActivity)
                 allChannels = rawLoadedChannels.filterNot { ch ->
-                    (hide4k && MediaClassifier.isLikely4kLiveChannel(ch.name, ch.group, ch.url)) ||
+                    MediaClassifier.matchesHiddenLiveQualityTags(ch.name, ch.group, ch.url, hiddenQualTags) ||
                         ch.group in hiddenGroups ||
                         ch.channelKey in hiddenChs
                 }
@@ -1566,23 +1692,62 @@ class MainActivity : AppCompatActivity() {
                 groupBtn.text = "Group: ${activeGroup.take(24)} ▾"
                 chAdapter.submit(filteredChannels.take(displayedCount), favs)
                 recycler.scrollToPosition(0)
-                statusTv.text = "${filteredChannels.size} of ${allChannels.size} channels$hiddenTag$epgStatusSuffix  •  ☰ / hold OK = Options"
+                updateScrubberPos(0)
+                statusTv.text = "${filteredChannels.size} of ${allChannels.size} channels$hiddenTag$epgStatusSuffix  •  ▶ Scrubber  •  ☰ Options"
             }
 
             refreshLiveListFn = { applyFilters() }
 
+            fun openBatchHideGroupsDialog() {
+                val allRawGroups = rawLoadedChannels.map { it.group }.distinct().sorted()
+                val curHidden = TankStorage.getHiddenLiveGroups(this@MainActivity)
+                UiHelpers.showTvMultiToggleDialog(
+                    context = this@MainActivity,
+                    title = "Hide Multiple Channel Groups (${allRawGroups.size})",
+                    subtitle = "Checked [✓] groups will be hidden from Live TV",
+                    items = allRawGroups.map { it to it },
+                    initialCheckedKeys = curHidden,
+                    applyLabel = "Save Hidden",
+                    restoreFocusTo = groupBtn
+                ) { nextHidden ->
+                    val toRemove = curHidden - nextHidden
+                    val toAdd = nextHidden - curHidden
+                    toRemove.forEach { TankStorage.toggleHiddenLiveGroup(this@MainActivity, it) }
+                    toAdd.forEach { TankStorage.toggleHiddenLiveGroup(this@MainActivity, it) }
+                    if (activeGroup in nextHidden) activeGroup = "All Channels"
+                    UiHelpers.showQuickToast(this@MainActivity, "${nextHidden.size} group(s) hidden")
+                    applyFilters()
+                }
+            }
+
             groupBtn.setOnClickListener {
                 val groups = buildGroups()
-                val curIdx = groups.indexOf(activeGroup).coerceAtLeast(0)
+                val pickerOptions = listOf("⚙ Hide / Manage Multiple Groups...") + groups
+                val curIdx = (groups.indexOf(activeGroup).takeIf { it >= 0 }?.plus(1)) ?: 1
                 UiHelpers.showTvPickerDialog(
                     context = this@MainActivity,
                     title = "Select Channel Group (${groups.size})",
-                    options = groups,
+                    options = pickerOptions,
                     selectedIndex = curIdx,
-                    restoreFocusTo = groupBtn
+                    restoreFocusTo = groupBtn,
+                    hintText = "☰ / Hold OK = Hide Group",
+                    onSecondaryAction = { idx, dismiss ->
+                        val grp = pickerOptions.getOrNull(idx) ?: return@showTvPickerDialog
+                        if (idx > 0 && grp != "⭐ Favorites" && grp != "🕘 Recent" && grp != "All Channels") {
+                            TankStorage.toggleHiddenLiveGroup(this@MainActivity, grp)
+                            if (activeGroup == grp) activeGroup = "All Channels"
+                            UiHelpers.showQuickToast(this@MainActivity, "Hidden group: $grp")
+                            dismiss()
+                            applyFilters()
+                        }
+                    }
                 ) { which ->
-                    activeGroup = groups[which]
-                    applyFilters()
+                    if (which == 0) {
+                        openBatchHideGroupsDialog()
+                    } else {
+                        activeGroup = pickerOptions[which]
+                        applyFilters()
+                    }
                 }
             }
 
@@ -1895,39 +2060,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
         headerRow.addView(ytAccountBtn)
-
-        val installedClients = SmartTubeHelper.findInstalledClients(this)
-        val preferredClient = SmartTubeHelper.findPreferredSmartTube(this)
-        var smartTubeBtn: Button? = null
-        if (preferredClient != null) {
-            smartTubeBtn = Button(this).apply {
-                id = View.generateViewId()
-                text = "Open ${preferredClient.label}"
-                isAllCaps = false
-                setTextColor(ThemeColors.TEXT_PRIMARY)
-                textSize = 12f
-                background = UiHelpers.focusableBg(context)
-                val h = UiHelpers.dp(context, 12)
-                val v = UiHelpers.dp(context, 6)
-                setPadding(h, v, h, v)
-                setOnClickListener {
-                    if (installedClients.size == 1) {
-                        runCatching { startActivity(preferredClient.launchIntent) }
-                    } else {
-                        UiHelpers.showTvPickerDialog(
-                            context = this@MainActivity,
-                            title = "Launch External YouTube App",
-                            options = installedClients.map { "${it.label} (${it.packageName})" },
-                            selectedIndex = 0,
-                            restoreFocusTo = this
-                        ) { idx ->
-                            runCatching { startActivity(installedClients[idx].launchIntent) }
-                        }
-                    }
-                }
-            }
-            headerRow.addView(smartTubeBtn)
-        }
         container.addView(headerRow)
 
         val searchRow = LinearLayout(this).apply {
@@ -1964,9 +2096,8 @@ class MainActivity : AppCompatActivity() {
             setPadding(h, v, h, v)
         }
         searchInput.nextFocusUpId = ytAccountBtn.id
-        searchGoBtn.nextFocusUpId = smartTubeBtn?.id ?: ytAccountBtn.id
+        searchGoBtn.nextFocusUpId = ytAccountBtn.id
         ytAccountBtn.nextFocusDownId = searchInput.id
-        smartTubeBtn?.nextFocusDownId = searchGoBtn.id
         searchRow.addView(searchInput)
         searchRow.addView(searchGoBtn)
         container.addView(searchRow)
@@ -2685,7 +2816,7 @@ class MainActivity : AppCompatActivity() {
             else -> "Customize  ▸"
         }
         val liveBadge = buildList {
-            if (s.hide4kLiveChannels) add("4K/8K Off")
+            if (s.hiddenLiveQualityTags.isNotEmpty()) add("${s.hiddenLiveQualityTags.joinToString("/")} Off")
             val customHidden = hiddenGroups.size + hiddenChs.size
             if (customHidden > 0) add("$customHidden Hidden")
         }.joinToString(" • ").ifBlank { "All Channels" } + "  ▸"
@@ -2731,8 +2862,8 @@ class MainActivity : AppCompatActivity() {
         hubRows[SettingsPage.SYSTEM] = addSettingRow(
             col,
             "Appearance, Network & System",
-            "Accent color (${ThemeColors.accentLabel(s.accentColor)}), DoH (${s.dohProvider}), caches & RAM info",
-            { "v0.8.2  ▸" }
+            "Accent color (${ThemeColors.accentLabel(s.accentColor)}), Sidebar (${if (s.autoCollapseSidebar) "Icons" else "Full"}), DoH (${s.dohProvider})",
+            { "v0.8.3  ▸" }
         ) { _, _ -> openSettingsPage(SettingsPage.SYSTEM) }
 
         val targetFocus = hubRows[lastSettingsHubFocusPage] ?: hubRows.values.firstOrNull()
@@ -3280,6 +3411,40 @@ class MainActivity : AppCompatActivity() {
             refresh()
         }
 
+        val audioOffsets = listOf(-500, -400, -350, -300, -250, -200, -150, -100, -50, 0, 50, 100, 150, 200, 300, 500)
+        addSettingRow(
+            col,
+            "Default Audio Sync Offset (Bluetooth A2DP)",
+            "Negative ms compensates for late Bluetooth audio • Positive ms delays early audio (also adjustable live in player)",
+            {
+                val cur = TankStorage.getSettings(this).audioOffsetMs
+                when {
+                    cur == 0 -> "0 ms (Default)"
+                    cur < 0 -> "$cur ms (Bluetooth)"
+                    else -> "+$cur ms"
+                }
+            }
+        ) { row, refresh ->
+            val cur = TankStorage.getSettings(this).audioOffsetMs
+            val curIdx = audioOffsets.indices.minByOrNull { kotlin.math.abs(audioOffsets[it] - cur) } ?: audioOffsets.indexOf(0)
+            UiHelpers.showTvPickerDialog(
+                this,
+                "Default Audio Sync Offset",
+                audioOffsets.map { ms ->
+                    when {
+                        ms == 0 -> "0 ms (Default)"
+                        ms < 0 -> "$ms ms  (Audio Late / Bluetooth)"
+                        else -> "+$ms ms  (Audio Early)"
+                    }
+                },
+                curIdx,
+                row
+            ) { idx ->
+                TankStorage.updateSettings(this) { it.copy(audioOffsetMs = audioOffsets[idx]) }
+                refresh()
+            }
+        }
+
         addCategoryHeader(col, "SUBTITLES")
 
         val subLangs = listOf(
@@ -3381,16 +3546,30 @@ class MainActivity : AppCompatActivity() {
             refresh()
         }
 
-        val subPositions = listOf("Low", "Standard", "Raised")
+        val subPercents = listOf(2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 25, 28, 30)
         addSettingRow(
             col,
-            "Subtitle Vertical Position",
-            "Adjusts how high captions sit above the bottom edge",
-            { subPositions.getOrElse(TankStorage.getSettings(this).subtitleBottomMarginLevel) { "Standard" } }
+            "Subtitle Bottom Position (%)",
+            "Fine-grained bottom offset % from the screen edge (also adjustable ±2% live in player)",
+            { "${TankStorage.getSettings(this).subtitleBottomPercent}%" }
         ) { row, refresh ->
-            val curIdx = TankStorage.getSettings(this).subtitleBottomMarginLevel.coerceIn(0, 2)
-            UiHelpers.showTvPickerDialog(this, "Subtitle Position", subPositions, curIdx, row) { idx ->
-                TankStorage.updateSettings(this) { it.copy(subtitleBottomMarginLevel = idx) }
+            val cur = TankStorage.getSettings(this).subtitleBottomPercent
+            val curIdx = subPercents.indices.minByOrNull { kotlin.math.abs(subPercents[it] - cur) } ?: 3
+            UiHelpers.showTvPickerDialog(
+                this,
+                "Subtitle Bottom Offset (%)",
+                subPercents.map { pct ->
+                    when (pct) {
+                        4 -> "$pct%  (Very Low)"
+                        8 -> "$pct%  (Standard)"
+                        14 -> "$pct%  (Raised)"
+                        else -> "$pct%"
+                    }
+                },
+                curIdx,
+                row
+            ) { idx ->
+                TankStorage.updateSettings(this) { it.copy(subtitleBottomPercent = subPercents[idx]) }
                 refresh()
             }
         }
@@ -3499,12 +3678,35 @@ class MainActivity : AppCompatActivity() {
 
         addSettingRow(
             col,
-            "Hide 4K / 8K / UHD Channels (Fire TV Stick 2nd Gen Safe)",
-            "Filters out 4K / 8K / 2160p / 4320p / HDR channels that fail hardware decoder init on MT8127D",
-            { if (TankStorage.getSettings(this).hide4kLiveChannels) "ON" else "OFF" }
-        ) { _, refresh ->
-            TankStorage.updateSettings(this) { it.copy(hide4kLiveChannels = !it.hide4kLiveChannels) }
-            refresh()
+            "Hide Channel Quality / Resolution Tags (Fire TV Stick Safe)",
+            "Pick exactly which tags (4K, 8K, UHD, HDR, HEVC 10-bit, RAW) to filter out — leave 8K unchecked if your provider mislabels 1080p streams as 8K",
+            {
+                val tags = TankStorage.getSettings(this).hiddenLiveQualityTags
+                if (tags.isEmpty()) "None  ▾" else "${tags.joinToString(", ")}  ▾"
+            }
+        ) { rowView, refresh ->
+            val curTags = TankStorage.getSettings(this).hiddenLiveQualityTags
+            UiHelpers.showTvMultiToggleDialog(
+                context = this,
+                title = "Hide Live TV Quality Tags",
+                subtitle = "Checked [✓] tags are hidden from Live TV channel lists",
+                items = MediaClassifier.LIVE_QUALITY_FILTER_OPTIONS,
+                initialCheckedKeys = curTags,
+                applyLabel = "Save Filter",
+                restoreFocusTo = rowView
+            ) { nextTags ->
+                TankStorage.updateSettings(this) {
+                    it.copy(
+                        hiddenLiveQualityTags = nextTags,
+                        hide4kLiveChannels = nextTags.isNotEmpty()
+                    )
+                }
+                refresh()
+                UiHelpers.showQuickToast(
+                    this,
+                    if (nextTags.isEmpty()) "All quality tags visible" else "Hiding: ${nextTags.joinToString(", ")}"
+                )
+            }
         }
 
         val hiddenGroupsRow = addSettingRow(
@@ -3992,6 +4194,17 @@ class MainActivity : AppCompatActivity() {
         }
         focusTargets["sys_accent"] = accentRow
 
+        addSettingRow(
+            col,
+            "Auto-Collapse Sidebar to Icons",
+            "Shrinks the left navigation rail to compact icons while browsing content and expands automatically when you move left into it",
+            { if (TankStorage.getSettings(this).autoCollapseSidebar) "ON (Icon Rail)" else "OFF (Always Expanded)" }
+        ) { _, refresh ->
+            val updated = TankStorage.updateSettings(this) { it.copy(autoCollapseSidebar = !it.autoCollapseSidebar) }
+            applyRailExpandedState(!updated.autoCollapseSidebar)
+            refresh()
+        }
+
         val dohOptions = listOf(
             "system" to "System DNS",
             "cloudflare" to "Cloudflare (1.1.1.1)",
@@ -4052,7 +4265,7 @@ class MainActivity : AppCompatActivity() {
         val totalMb = mi.totalMem / (1024 * 1024)
 
         col.addView(TextView(this).apply {
-            text = "Device: ${Build.MODEL} • Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) • RAM: ${availMb}MB free / ${totalMb}MB total • Nuvio Tank v0.8.2"
+            text = "Device: ${Build.MODEL} • Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) • RAM: ${availMb}MB free / ${totalMb}MB total • Nuvio Tank v0.8.3"
             setTextColor(ThemeColors.TEXT_SECONDARY)
             textSize = 11f
             setPadding(UiHelpers.dp(context, 4), UiHelpers.dp(context, 14), 0, 0)
@@ -4388,13 +4601,13 @@ class MainActivity : AppCompatActivity() {
                 return@launch
             }
 
-            qrIv.setImageBitmap(UiHelpers.generateQrBitmap(start.verificationUrl, 360))
+            qrIv.setImageBitmap(UiHelpers.generateQrBitmap(start.verificationUrlComplete, 360))
             qrIv.visibility = View.VISIBLE
             codeTv.text = start.userCode
             codeTv.visibility = View.VISIBLE
             urlTv.text = start.verificationUrl
             urlTv.visibility = View.VISIBLE
-            statusTv.text = "Scan QR or visit google.com/device on your phone & enter the code above"
+            statusTv.text = "Scan QR to auto-fill code on Google (or open http://$serverIp:8765 on your phone)"
 
             var intervalSec = start.intervalSec.coerceAtLeast(3)
             while (dialog.isShowing) {
@@ -4415,6 +4628,96 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    private fun showLocalPhoneDashboardQrDialog(restoreFocusTo: View) {
+        val dialog = Dialog(this)
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        val lanUrl = "http://$serverIp:8765"
+
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            background = UiHelpers.roundedBg(this@MainActivity, ThemeColors.BG_RAIL, Color.parseColor("#22C55E"), 2, 12)
+            val p = UiHelpers.dp(context, 20)
+            setPadding(p, p, p, p)
+        }
+        panel.addView(UiHelpers.makeBadge(this, "LOCAL PHONE DASHBOARD (WI-FI)", Color.parseColor("#15803D"), Color.WHITE))
+        panel.addView(TextView(this).apply {
+            text = lanUrl
+            setTextColor(Color.parseColor("#86EFAC"))
+            textSize = 18f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, UiHelpers.dp(context, 8), 0, UiHelpers.dp(context, 4))
+        })
+        panel.addView(TextView(this).apply {
+            text = "Scan with your phone on the same Wi-Fi to configure M3U / Xtream / .xml.gz EPG, sign into YouTube directly, import Kaptain Collections, or use /remote."
+            setTextColor(ThemeColors.TEXT_SECONDARY)
+            textSize = 11.5f
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, UiHelpers.dp(context, 12))
+            layoutParams = LinearLayout.LayoutParams(UiHelpers.dp(context, 380), ViewGroup.LayoutParams.WRAP_CONTENT)
+        })
+
+        val qrIv = ImageView(this).apply {
+            val sz = UiHelpers.dp(context, 185)
+            layoutParams = LinearLayout.LayoutParams(sz, sz).apply { bottomMargin = UiHelpers.dp(context, 12) }
+            setBackgroundColor(Color.WHITE)
+        }
+        val existingQr = cachedLanQrBitmap
+        if (cachedLanQrUrl == lanUrl && existingQr != null && !existingQr.isRecycled) {
+            qrIv.setImageBitmap(existingQr)
+        } else {
+            scope.launch(Dispatchers.Default) {
+                val bmp = UiHelpers.generateQrBitmap(lanUrl, 340)
+                withContext(Dispatchers.Main) {
+                    cachedLanQrUrl = lanUrl
+                    cachedLanQrBitmap = bmp
+                    qrIv.setImageBitmap(bmp)
+                }
+            }
+        }
+        panel.addView(qrIv)
+
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        val accountsBtn = Button(this).apply {
+            text = "Accounts & Addons"
+            isAllCaps = false
+            setTextColor(ThemeColors.TEXT_PRIMARY)
+            background = UiHelpers.focusableBg(context)
+            val h = UiHelpers.dp(context, 14)
+            val v = UiHelpers.dp(context, 8)
+            setPadding(h, v, h, v)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { rightMargin = UiHelpers.dp(context, 8) }
+            setOnClickListener {
+                dialog.dismiss()
+                openSettingsPage(SettingsPage.ACCOUNTS)
+            }
+        }
+        val closeBtn = Button(this).apply {
+            text = "Close"
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            background = UiHelpers.focusableBg(context, normalColor = Color.parseColor("#15803D"))
+            val h = UiHelpers.dp(context, 18)
+            val v = UiHelpers.dp(context, 8)
+            setPadding(h, v, h, v)
+            setOnClickListener { dialog.dismiss() }
+        }
+        btnRow.addView(accountsBtn)
+        btnRow.addView(closeBtn)
+        panel.addView(btnRow)
+
+        dialog.setContentView(panel)
+        dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+        dialog.setOnDismissListener { restoreFocusTo.post { restoreFocusTo.requestFocus() } }
+        dialog.show()
+        closeBtn.post { closeBtn.requestFocus() }
     }
 
     private fun showManualAddonDialog(restoreFocusTo: View) {
@@ -4842,6 +5145,21 @@ class MainActivity : AppCompatActivity() {
         private var items: List<MetaItem> = emptyList()
 
         fun submit(newItems: List<MetaItem>) {
+            val oldItems = items
+            if (oldItems.isNotEmpty() && newItems.size > oldItems.size) {
+                var prefixSame = true
+                for (i in oldItems.indices) {
+                    if (oldItems[i].id != newItems[i].id) {
+                        prefixSame = false
+                        break
+                    }
+                }
+                if (prefixSame) {
+                    items = newItems
+                    notifyItemRangeInserted(oldItems.size, newItems.size - oldItems.size)
+                    return
+                }
+            }
             items = newItems
             notifyDataSetChanged()
         }
@@ -4914,6 +5232,21 @@ class MainActivity : AppCompatActivity() {
         private var items: List<MetaItem> = emptyList()
 
         fun submit(newItems: List<MetaItem>) {
+            val oldItems = items
+            if (oldItems.isNotEmpty() && newItems.size > oldItems.size) {
+                var prefixSame = true
+                for (i in oldItems.indices) {
+                    if (oldItems[i].id != newItems[i].id) {
+                        prefixSame = false
+                        break
+                    }
+                }
+                if (prefixSame) {
+                    items = newItems
+                    notifyItemRangeInserted(oldItems.size, newItems.size - oldItems.size)
+                    return
+                }
+            }
             items = newItems
             notifyDataSetChanged()
         }
@@ -5215,6 +5548,21 @@ class MainActivity : AppCompatActivity() {
         private var favorites: Set<String> = emptySet()
 
         fun submit(newItems: List<LiveChannel>, favKeys: Set<String>) {
+            val oldItems = items
+            if (oldItems.isNotEmpty() && newItems.size > oldItems.size && favKeys == favorites) {
+                var prefixSame = true
+                for (i in oldItems.indices) {
+                    if (oldItems[i].channelKey != newItems[i].channelKey) {
+                        prefixSame = false
+                        break
+                    }
+                }
+                if (prefixSame) {
+                    items = newItems
+                    notifyItemRangeInserted(oldItems.size, newItems.size - oldItems.size)
+                    return
+                }
+            }
             items = newItems
             favorites = favKeys
             notifyDataSetChanged()

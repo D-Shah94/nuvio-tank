@@ -1,8 +1,6 @@
 package com.nuvio.tank
 
 import android.content.Context
-import android.content.Intent
-import android.net.Uri
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -47,76 +45,6 @@ data class YouTubeResolvedPlayback(
     val isLive: Boolean,
     val error: String? = null
 )
-
-data class InstalledYouTubeApp(
-    val label: String,
-    val packageName: String,
-    val launchIntent: Intent
-)
-
-object SmartTubeHelper {
-    private val KNOWN_CLIENTS = listOf(
-        "SmartTube" to "org.smarttube.stable",
-        "SmartTube Beta" to "org.smarttube.beta",
-        "SmartTube F-Droid" to "org.smarttube.fdroid",
-        "SmartTube (Legacy)" to "com.teamsmart.videomanager.tv",
-        "SmartTube (Legacy)" to "com.liskovsoft.smarttubetv",
-        "SmartTube Beta (Legacy)" to "com.liskovsoft.smarttubetv.beta",
-        "YouTube for Fire TV" to "com.amazon.firetv.youtube",
-        "YouTube TV" to "com.google.android.youtube.tv"
-    )
-
-    fun findInstalledClients(context: Context): List<InstalledYouTubeApp> {
-        val pm = context.packageManager
-        val found = LinkedHashMap<String, InstalledYouTubeApp>()
-
-        for ((label, pkg) in KNOWN_CLIENTS) {
-            val intent = pm.getLeanbackLaunchIntentForPackage(pkg)
-                ?: pm.getLaunchIntentForPackage(pkg)
-            if (intent != null) {
-                found[pkg] = InstalledYouTubeApp(label, pkg, intent)
-            }
-        }
-
-        runCatching {
-            val probe = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/watch?v=dQw4w9WgXcQ"))
-            val activities = pm.queryIntentActivities(probe, 0)
-            for (ri in activities) {
-                val pkg = ri.activityInfo?.packageName ?: continue
-                if (pkg == context.packageName || found.containsKey(pkg)) continue
-                val lowPkg = pkg.lowercase()
-                if (lowPkg.contains("smarttube") || lowPkg.contains("youtube") || lowPkg.contains("newpipe")) {
-                    val launch = pm.getLeanbackLaunchIntentForPackage(pkg)
-                        ?: pm.getLaunchIntentForPackage(pkg)
-                        ?: continue
-                    val appLabel = runCatching { ri.loadLabel(pm).toString() }.getOrDefault(pkg)
-                    found[pkg] = InstalledYouTubeApp(appLabel, pkg, launch)
-                }
-            }
-        }
-
-        return found.values.toList()
-    }
-
-    fun findPreferredSmartTube(context: Context): InstalledYouTubeApp? {
-        val all = findInstalledClients(context)
-        return all.firstOrNull { it.packageName.contains("smarttube", true) || it.packageName.contains("teamsmart", true) }
-            ?: all.firstOrNull()
-    }
-
-    fun openVideoInClient(context: Context, videoId: String, pkgName: String? = null): Boolean {
-        val targetPkg = pkgName ?: findPreferredSmartTube(context)?.packageName ?: return false
-        val watchUrl = "https://www.youtube.com/watch?v=$videoId"
-        return runCatching {
-            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(watchUrl)).apply {
-                setPackage(targetPkg)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            context.startActivity(intent)
-            true
-        }.getOrDefault(false)
-    }
-}
 
 object YouTubeEngine {
     private const val USER_AGENT =

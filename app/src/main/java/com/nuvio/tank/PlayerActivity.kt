@@ -170,6 +170,8 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
     // Playback, HUD, Menu & Key State
     private var appVolumePercent = 100 // 0..200 (0..100 perceptual curve, 105..200 LoudnessEnhancer)
     private var preMuteVolume = 100
+    @Volatile
+    private var audioOffsetMs: Int = 0 // -1000..+1000 ms live A/V sync offset (negative = Bluetooth late audio)
     private var currentSpeed = 1.0f
     private var showStats = false
     private var activeVideoDecoderName = ""
@@ -216,8 +218,10 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
             LiveTvEngine.clearCache()
         }
 
-        appVolumePercent = TankStorage.getSettings(this).appVolumePercent.coerceIn(0, 200)
+        val initSettings = TankStorage.getSettings(this)
+        appVolumePercent = initSettings.appVolumePercent.coerceIn(0, 200)
         if (appVolumePercent > 0) preMuteVolume = appVolumePercent
+        audioOffsetMs = initSettings.audioOffsetMs.coerceIn(-1000, 1000)
 
         buildLayout()
         if (!loadSessionFromIntent(intent)) {
@@ -364,18 +368,18 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
             )
             pendingYoutubeResolveJob?.cancel()
             pendingYoutubeResolveJob = scope.launch {
-                val resolved = YouTubeStreamPrefetcher.getOrResolve(this@PlayerActivity, pendingYtId)
+                var resolved = YouTubeStreamPrefetcher.getOrResolve(this@PlayerActivity, pendingYtId)
+                if (resolved.streams.isEmpty()) {
+                    // One automatic fresh native retry before giving up (never bounce out to external SmartTube)
+                    resolved = YouTubeEngine.resolvePlayback(this@PlayerActivity, pendingYtId)
+                }
                 if (resolved.streams.isEmpty()) {
                     ytLoadingOverlay.visibility = View.GONE
-                    if (SmartTubeHelper.openVideoInClient(this@PlayerActivity, pendingYtId)) {
-                        UiHelpers.showQuickToast(this@PlayerActivity, "Opening in SmartTube...")
-                    } else {
-                        UiHelpers.showQuickToast(
-                            this@PlayerActivity,
-                            "Could not play video: ${resolved.error ?: "unavailable"}",
-                            long = true
-                        )
-                    }
+                    UiHelpers.showQuickToast(
+                        this@PlayerActivity,
+                        "Could not play YouTube video natively: ${resolved.error ?: "unavailable"}",
+                        long = true
+                    )
                     finish()
                     return@launch
                 }
@@ -959,6 +963,23 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
     // Playback Lifecycle, FFmpeg Stereo Downmix (1ch..8ch -> 2ch) & Failover
     // =========================================================================
 
+    private class OffsetAudioSink(
+        private val delegate: AudioSink,
+        private val offsetUsProvider: () -> Long
+    ) : AudioSink by delegate {
+        override fun getCurrentPositionUs(sourceEnded: Boolean): Long {
+            val pos = delegate.getCurrentPositionUs(sourceEnded)
+            return if (pos == AudioSink.CURRENT_POSITION_NOT_SET) pos
+            else (pos + offsetUsProvider()).coerceAtLeast(0L)
+        }
+    }
+
+    private fun formatAudioOffsetMs(ms: Int): String = when {
+        ms == 0 -> "0 ms"
+        ms < 0 -> "$ms ms (Audio Late / BT)"
+        else -> "+$ms ms (Audio Early)"
+    }
+
     private fun buildStereoDownmixMatrix(inputChannels: Int): ChannelMixingMatrix {
         // Explicit ITU/Dolby downmix weights + 1ch mono -> 2ch stereo upmix for Bluetooth A2DP
         val coeffs = when (inputChannels) {
@@ -1087,11 +1108,12 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
                         putChannelMixingMatrix(buildStereoDownmixMatrix(ch))
                     }
                 }
-                return DefaultAudioSink.Builder(context)
+                val baseSink = DefaultAudioSink.Builder(context)
                     .setEnableFloatOutput(enableFloatOutput)
                     .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
                     .setAudioProcessors(arrayOf(downmix))
                     .build()
+                return OffsetAudioSink(baseSink) { audioOffsetMs * 1000L }
             }
         }.setExtensionRendererMode(extMode)
             .setEnableDecoderFallback(true)
@@ -1798,11 +1820,7 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
         } else {
             if (s.subtitleBold) Typeface.DEFAULT_BOLD else Typeface.SANS_SERIF
         }
-        val bottomFrac = when (s.subtitleBottomMarginLevel) {
-            0 -> 0.05f
-            2 -> 0.13f
-            else -> 0.08f
-        }
+        val bottomFrac = (s.subtitleBottomPercent.coerceIn(2, 30)) / 100f
 
         playerView.subtitleView?.apply {
             setApplyEmbeddedStyles(false)
@@ -1956,7 +1974,7 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
     }
 
     private fun getFilteredChannelMenuEntries(): List<Pair<Int, LiveChannel>> {
-        val hide4k = TankStorage.getSettings(this).hide4kLiveChannels
+        val hiddenTags = TankStorage.getSettings(this).hiddenLiveQualityTags
         val base = when (channelMenuGroup) {
             "All Channels" -> liveChannels.mapIndexed { idx, ch -> idx to ch }
             "⭐ Favorites" -> {
@@ -1970,8 +1988,8 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
             }
             else -> liveChannels.mapIndexedNotNull { idx, ch -> if (ch.group == channelMenuGroup) idx to ch else null }
         }
-        return if (!hide4k) base else base.filter { (idx, ch) ->
-            idx == currentLiveChannelIdx || !MediaClassifier.isLikely4kLiveChannel(ch.name, ch.group, ch.url)
+        return if (hiddenTags.isEmpty()) base else base.filter { (idx, ch) ->
+            idx == currentLiveChannelIdx || !MediaClassifier.matchesHiddenLiveQualityTags(ch.name, ch.group, ch.url, hiddenTags)
         }
     }
 
@@ -2130,13 +2148,6 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
                     updateStatsOverlay()
                     renderMenuPage(MenuPage.ROOT, preserveFocusKey = "root_stats")
                 }
-                val ytId = youtubeVideoId
-                if (!ytId.isNullOrBlank() && SmartTubeHelper.findPreferredSmartTube(this) != null) {
-                    addBtn("root_smarttube", "Open in SmartTube") {
-                        SmartTubeHelper.openVideoInClient(this, ytId)
-                        closeQuickMenu()
-                    }
-                }
                 addBtn("root_ext", "Open in External Player") {
                     val url = streams.getOrNull(currentStreamIdx)?.url ?: return@addBtn
                     saveProgressNow(pushToCloud = true)
@@ -2228,17 +2239,27 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
                         }
                     }
                 }
-                addSection("Weight & Position")
+                addSection("Weight & Bottom Offset (${s.subtitleBottomPercent}%)")
                 addBtn("sub_bold", "Bold Captions: ${if (s.subtitleBold) "ON" else "OFF"}", highlight = s.subtitleBold) {
                     TankStorage.updateSettings(this) { it.copy(subtitleBold = !it.subtitleBold) }
                     applySubtitleStyle()
                     renderMenuPage(MenuPage.SUBTITLE_STYLE, preserveFocusKey = "sub_bold")
                 }
-                listOf(0 to "Position: Low", 1 to "Position: Standard", 2 to "Position: Raised").forEach { (lvl, lbl) ->
-                    val sel = s.subtitleBottomMarginLevel == lvl
-                    val key = "sub_pos_$lvl"
-                    addBtn(key, if (sel) "✓ $lbl" else lbl, highlight = sel) {
-                        TankStorage.updateSettings(this) { it.copy(subtitleBottomMarginLevel = lvl) }
+                addBtn("sub_pos_up", "▲ Raise Subtitles (+2% → ${(s.subtitleBottomPercent + 2).coerceAtMost(30)}%)") {
+                    TankStorage.updateSettings(this) { it.copy(subtitleBottomPercent = (it.subtitleBottomPercent + 2).coerceAtMost(30)) }
+                    applySubtitleStyle()
+                    renderMenuPage(MenuPage.SUBTITLE_STYLE, preserveFocusKey = "sub_pos_up")
+                }
+                addBtn("sub_pos_dn", "▼ Lower Subtitles (-2% → ${(s.subtitleBottomPercent - 2).coerceAtLeast(2)}%)") {
+                    TankStorage.updateSettings(this) { it.copy(subtitleBottomPercent = (it.subtitleBottomPercent - 2).coerceAtLeast(2)) }
+                    applySubtitleStyle()
+                    renderMenuPage(MenuPage.SUBTITLE_STYLE, preserveFocusKey = "sub_pos_dn")
+                }
+                listOf(4, 8, 12, 16, 22).forEach { pct ->
+                    val sel = s.subtitleBottomPercent == pct
+                    val key = "sub_pos_pct_$pct"
+                    addBtn(key, if (sel) "✓ Position: $pct%" else "Position: $pct%", highlight = sel) {
+                        TankStorage.updateSettings(this) { it.copy(subtitleBottomPercent = pct) }
                         applySubtitleStyle()
                         renderMenuPage(MenuPage.SUBTITLE_STYLE, preserveFocusKey = key)
                     }
@@ -2337,8 +2358,42 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
             }
 
             MenuPage.AUDIO -> {
-                addHeader("Audio Tracks")
+                addHeader("Audio & Sync")
                 addBtn("back", "← Back") { renderMenuPage(MenuPage.ROOT) }
+
+                addSection("Live Audio Sync Offset: ${formatAudioOffsetMs(audioOffsetMs)}")
+                addBtn("aud_off_m100", "-100 ms  (Audio Late / Bluetooth)") {
+                    audioOffsetMs = (audioOffsetMs - 100).coerceIn(-1000, 1000)
+                    renderMenuPage(MenuPage.AUDIO, preserveFocusKey = "aud_off_m100")
+                }
+                addBtn("aud_off_m25", "-25 ms  (Fine Bluetooth Sync)") {
+                    audioOffsetMs = (audioOffsetMs - 25).coerceIn(-1000, 1000)
+                    renderMenuPage(MenuPage.AUDIO, preserveFocusKey = "aud_off_m25")
+                }
+                addBtn("aud_off_p25", "+25 ms  (Audio Early)") {
+                    audioOffsetMs = (audioOffsetMs + 25).coerceIn(-1000, 1000)
+                    renderMenuPage(MenuPage.AUDIO, preserveFocusKey = "aud_off_p25")
+                }
+                addBtn("aud_off_p100", "+100 ms  (Audio Early)") {
+                    audioOffsetMs = (audioOffsetMs + 100).coerceIn(-1000, 1000)
+                    renderMenuPage(MenuPage.AUDIO, preserveFocusKey = "aud_off_p100")
+                }
+                if (audioOffsetMs != 0) {
+                    addBtn("aud_off_reset", "Reset Audio Offset (0 ms)") {
+                        audioOffsetMs = 0
+                        renderMenuPage(MenuPage.AUDIO, preserveFocusKey = "aud_off_reset")
+                    }
+                }
+                val savedDefOff = s.audioOffsetMs
+                if (audioOffsetMs != savedDefOff) {
+                    addBtn("aud_off_save", "Save ${audioOffsetMs} ms as Default (All Streams)", highlight = true) {
+                        TankStorage.updateSettings(this) { it.copy(audioOffsetMs = audioOffsetMs) }
+                        UiHelpers.showQuickToast(this, "Saved default audio offset: ${audioOffsetMs} ms")
+                        renderMenuPage(MenuPage.AUDIO, preserveFocusKey = "aud_off_save")
+                    }
+                }
+
+                addSection("Audio Tracks")
                 val exo = player
                 val groups = exo?.currentTracks?.groups?.filter { it.type == C.TRACK_TYPE_AUDIO }.orEmpty()
                 if (exo == null || groups.isEmpty()) {
@@ -2399,12 +2454,17 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
             MenuPage.SUBTITLES -> {
                 addHeader("Subtitles & Sync")
                 addBtn("back", "← Back") { renderMenuPage(MenuPage.ROOT) }
-                addBtn("sub_style_link", "Subtitle Size & Appearance  ▸") {
+                addBtn("sub_style_link", "Subtitle Size & Position (${s.subtitleBottomPercent}%)  ▸") {
                     renderMenuPage(MenuPage.SUBTITLE_STYLE)
+                }
+                addBtn("sub_audio_sync_link", "Audio Sync Offset (${formatAudioOffsetMs(audioOffsetMs)})  ▸", highlight = audioOffsetMs != 0) {
+                    renderMenuPage(MenuPage.AUDIO)
                 }
 
                 // Real-time debounced external subtitle timing + "Sync by Ear"
-                if (activeExternalSub != null) {
+                if (activeExternalSub == null) {
+                    addSection("Subtitle Shift: Pick an Addon/YouTube subtitle below to shift caption timing (or use Audio Sync Offset above for embedded tracks)")
+                } else {
                     addSection("External Subtitle Timing: ${formatOffsetSec(subtitleOffsetMs)}")
                     addBtn("sync_minus", "-0.25s  (Show Earlier)") {
                         subtitleOffsetMs = (subtitleOffsetMs - 250L).coerceAtLeast(-15_000L)
@@ -2689,6 +2749,10 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
         pendingYoutubeResolveJob?.cancel()
         pendingYoutubeResolveJob = scope.launch {
             val resolved = YouTubeStreamPrefetcher.getOrResolve(this@PlayerActivity, video.videoId)
+            if (resolved.streams.isEmpty()) {
+                // One automatic fresh native retry on transient extraction hiccups
+                resolved = YouTubeEngine.resolveVideo(this@PlayerActivity, video.videoId)
+            }
             if (resolved.streams.isEmpty()) {
                 ytLoadingOverlay.visibility = View.GONE
                 UiHelpers.showQuickToast(this@PlayerActivity, "Could not load video: ${resolved.error ?: "unavailable"}", long = true)
