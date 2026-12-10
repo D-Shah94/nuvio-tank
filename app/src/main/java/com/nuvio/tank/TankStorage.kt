@@ -69,7 +69,8 @@ data class NuvioCollectionFolder(
     val subtitle: String = "",
     val coverImageUrl: String? = null,
     val hideTitle: Boolean = false,
-    val sources: List<NuvioCollectionSource> = emptyList()
+    val sources: List<NuvioCollectionSource> = emptyList(),
+    val enabled: Boolean = true
 )
 
 data class NuvioCollection(
@@ -211,6 +212,8 @@ object TankStorage {
     private const val KEY_XTREAM = "iptv_xtream_json"
     private const val KEY_LIVE_FAVS = "iptv_favorite_keys"
     private const val KEY_LIVE_RECENTS = "iptv_recent_keys"
+    private const val KEY_LIVE_HIDDEN_GROUPS = "iptv_hidden_groups_v1"
+    private const val KEY_LIVE_HIDDEN_CHANNELS = "iptv_hidden_channels_v1"
     private const val KEY_YT_HISTORY = "youtube_history_json"
     private const val KEY_YT_OAUTH_CREDS = "youtube_oauth_creds_json"
     private const val KEY_YT_AUTH_SESSION = "youtube_auth_session_json"
@@ -246,6 +249,12 @@ object TankStorage {
     @Volatile
     private var cachedLiveFavorites: Set<String>? = null
 
+    @Volatile
+    private var cachedHiddenLiveGroups: Set<String>? = null
+
+    @Volatile
+    private var cachedHiddenLiveChannels: Set<String>? = null
+
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
@@ -261,6 +270,8 @@ object TankStorage {
             cachedLibraryIds = null
             cachedContinueWatching = null
             cachedLiveFavorites = null
+            cachedHiddenLiveGroups = null
+            cachedHiddenLiveChannels = null
         }
     }
 
@@ -655,6 +666,7 @@ object TankStorage {
                 if (f.subtitle.isNotBlank()) fObj.put("subtitle", f.subtitle)
                 if (!f.coverImageUrl.isNullOrBlank()) fObj.put("cover", f.coverImageUrl)
                 if (f.hideTitle) fObj.put("hideTitle", true)
+                if (!f.enabled) fObj.put("enabled", false)
                 fArr.put(fObj)
             }
             arr.put(
@@ -702,6 +714,77 @@ object TankStorage {
             }
             saveCollections(context, updated)
             return newState
+        }
+    }
+
+    fun toggleCollectionPinned(context: Context, collectionId: String): Boolean {
+        synchronized(storageLock) {
+            val current = getCollections(context)
+            var newState = false
+            val updated = current.map { col ->
+                if (col.id == collectionId) {
+                    newState = !col.pinned
+                    col.copy(pinned = newState)
+                } else col
+            }
+            saveCollections(context, updated)
+            return newState
+        }
+    }
+
+    fun moveCollection(context: Context, collectionId: String, delta: Int): Boolean {
+        synchronized(storageLock) {
+            val list = getCollections(context).toMutableList()
+            val idx = list.indexOfFirst { it.id == collectionId }
+            val target = idx + delta
+            if (idx < 0 || target !in list.indices) return false
+            val item = list.removeAt(idx)
+            list.add(target, item)
+            saveCollections(context, list)
+            return true
+        }
+    }
+
+    fun toggleCollectionFolderEnabled(context: Context, collectionId: String, folderId: String): Boolean {
+        synchronized(storageLock) {
+            val current = getCollections(context)
+            var newState = true
+            val updated = current.map { col ->
+                if (col.id == collectionId) {
+                    col.copy(
+                        folders = col.folders.map { f ->
+                            if (f.id == folderId) {
+                                newState = !f.enabled
+                                f.copy(enabled = newState)
+                            } else f
+                        }
+                    )
+                } else col
+            }
+            saveCollections(context, updated)
+            return newState
+        }
+    }
+
+    fun moveCollectionFolder(context: Context, collectionId: String, folderId: String, delta: Int): Boolean {
+        synchronized(storageLock) {
+            val current = getCollections(context)
+            var moved = false
+            val updated = current.map { col ->
+                if (col.id == collectionId) {
+                    val fList = col.folders.toMutableList()
+                    val idx = fList.indexOfFirst { it.id == folderId }
+                    val target = idx + delta
+                    if (idx >= 0 && target in fList.indices) {
+                        val item = fList.removeAt(idx)
+                        fList.add(target, item)
+                        moved = true
+                        col.copy(folders = fList)
+                    } else col
+                } else col
+            }
+            if (moved) saveCollections(context, updated)
+            return moved
         }
     }
 
@@ -763,6 +846,7 @@ object TankStorage {
                     val cover = optCleanString(f, "cover", "coverImageUrl", "image", "thumbnail")
                         .takeIf { it.startsWith("http", ignoreCase = true) }
                     val hideTitle = f.optBoolean("hideTitle", false)
+                    val fEnabled = f.optBoolean("enabled", true)
 
                     val sources = mutableListOf<NuvioCollectionSource>()
                     val sArr = f.optJSONArray("sources")?.takeIf { it.length() > 0 }
@@ -848,7 +932,7 @@ object TankStorage {
                         }
                     }
 
-                    folders.add(NuvioCollectionFolder(fId, fTitle, fSub, cover, hideTitle, sources))
+                    folders.add(NuvioCollectionFolder(fId, fTitle, fSub, cover, hideTitle, sources, fEnabled))
                 }
             }
 
@@ -864,11 +948,20 @@ object TankStorage {
         if (parsed.isEmpty()) {
             return false to "No valid Nuvio collections found in that JSON file."
         }
-        // Preserve local enabled/disabled choices when re-importing by collection id
+        // Preserve local enabled/pinned & folder enabled choices when re-importing by id
         val existingById = getCollections(context).associateBy { it.id }
         val merged = parsed.map { incoming ->
             val prev = existingById[incoming.id]
-            if (prev != null) incoming.copy(enabled = prev.enabled) else incoming
+            if (prev != null) {
+                val prevFolders = prev.folders.associateBy { it.id }
+                incoming.copy(
+                    enabled = prev.enabled,
+                    pinned = prev.pinned,
+                    folders = incoming.folders.map { f ->
+                        prevFolders[f.id]?.let { pf -> f.copy(enabled = pf.enabled) } ?: f
+                    }
+                )
+            } else incoming
         }
         saveCollections(context, merged)
         val totalFolders = merged.sumOf { it.folders.size }
@@ -1043,6 +1136,74 @@ object TankStorage {
             cachedLiveFavorites = set.toSet()
             prefs(context).edit().putString(KEY_LIVE_FAVS, arr.toString()).apply()
             return added
+        }
+    }
+
+    fun getHiddenLiveGroups(context: Context): Set<String> {
+        cachedHiddenLiveGroups?.let { return it }
+        synchronized(storageLock) {
+            cachedHiddenLiveGroups?.let { return it }
+            val result = decodeStringSet(prefs(context).getString(KEY_LIVE_HIDDEN_GROUPS, null))
+            cachedHiddenLiveGroups = result
+            return result
+        }
+    }
+
+    fun toggleHiddenLiveGroup(context: Context, groupName: String): Boolean {
+        val clean = groupName.trim()
+        if (clean.isBlank()) return false
+        synchronized(storageLock) {
+            val set = getHiddenLiveGroups(context).toMutableSet()
+            val hidden = if (clean in set) {
+                set.remove(clean)
+                false
+            } else {
+                set.add(clean)
+                true
+            }
+            val result = set.toSet()
+            cachedHiddenLiveGroups = result
+            prefs(context).edit().putString(KEY_LIVE_HIDDEN_GROUPS, encodeStringSet(result)).apply()
+            return hidden
+        }
+    }
+
+    fun getHiddenLiveChannels(context: Context): Set<String> {
+        cachedHiddenLiveChannels?.let { return it }
+        synchronized(storageLock) {
+            cachedHiddenLiveChannels?.let { return it }
+            val result = decodeStringSet(prefs(context).getString(KEY_LIVE_HIDDEN_CHANNELS, null))
+            cachedHiddenLiveChannels = result
+            return result
+        }
+    }
+
+    fun toggleHiddenLiveChannel(context: Context, channelKey: String): Boolean {
+        if (channelKey.isBlank()) return false
+        synchronized(storageLock) {
+            val set = getHiddenLiveChannels(context).toMutableSet()
+            val hidden = if (channelKey in set) {
+                set.remove(channelKey)
+                false
+            } else {
+                set.add(channelKey)
+                true
+            }
+            val result = set.toSet()
+            cachedHiddenLiveChannels = result
+            prefs(context).edit().putString(KEY_LIVE_HIDDEN_CHANNELS, encodeStringSet(result)).apply()
+            return hidden
+        }
+    }
+
+    fun clearHiddenLiveFilters(context: Context) {
+        synchronized(storageLock) {
+            cachedHiddenLiveGroups = emptySet()
+            cachedHiddenLiveChannels = emptySet()
+            prefs(context).edit()
+                .remove(KEY_LIVE_HIDDEN_GROUPS)
+                .remove(KEY_LIVE_HIDDEN_CHANNELS)
+                .apply()
         }
     }
 
@@ -1620,7 +1781,7 @@ object TankStorage {
         val s = getSettings(context)
         val collectionsArr = serializeCollectionsCompact(getCollections(context))
         val root = JSONObject()
-            .put("version", 9)
+            .put("version", 10)
             .put("m3uUrl", getM3uUrl(context))
             .put("epgUrl", getEpgUrl(context))
             .put("tmdbApiKey", getTmdbApiKey(context))
@@ -1629,6 +1790,8 @@ object TankStorage {
             .put("collections", collectionsArr)
             .put("library", JSONArray(p.getString(KEY_LIBRARY, "[]") ?: "[]"))
             .put("liveFavorites", JSONArray(p.getString(KEY_LIVE_FAVS, "[]") ?: "[]"))
+            .put("hiddenLiveGroups", JSONArray(encodeStringSet(getHiddenLiveGroups(context))))
+            .put("hiddenLiveChannels", JSONArray(encodeStringSet(getHiddenLiveChannels(context))))
 
         getXtreamConfig(context)?.let { x ->
             root.put(
@@ -1711,6 +1874,8 @@ object TankStorage {
             root.optJSONArray("addons")?.let { if (it.length() > 0) p.putString(KEY_ADDONS, it.toString()) }
             root.optJSONArray("library")?.let { p.putString(KEY_LIBRARY, it.toString()) }
             root.optJSONArray("liveFavorites")?.let { p.putString(KEY_LIVE_FAVS, it.toString()) }
+            root.optJSONArray("hiddenLiveGroups")?.let { p.putString(KEY_LIVE_HIDDEN_GROUPS, it.toString()) }
+            root.optJSONArray("hiddenLiveChannels")?.let { p.putString(KEY_LIVE_HIDDEN_CHANNELS, it.toString()) }
             p.apply()
 
             root.optJSONArray("collections")?.let { colsArr ->

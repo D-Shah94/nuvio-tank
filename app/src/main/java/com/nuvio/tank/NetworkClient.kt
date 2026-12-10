@@ -6,12 +6,17 @@ import coil.Coil
 import coil.ImageLoader
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
+import okhttp3.Dns
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.dnsoverhttps.DnsOverHttps
 import org.conscrypt.Conscrypt
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.security.KeyStore
 import java.security.Security
@@ -28,11 +33,51 @@ object NetworkClient {
 
     @Volatile
     private var clientInstance: OkHttpClient? = null
+    @Volatile
+    private var streamingClientInstance: OkHttpClient? = null
+    @Volatile
+    private var youtubeStreamingClientInstance: OkHttpClient? = null
     private val initLock = Any()
+
+    /**
+     * Prefers IPv4 addresses ahead of IPv6 when using System DNS to avoid dual-stack
+     * connection stalls on routers/ISPs with flaky IPv6 on Fire OS 5.
+     */
+    private val ipv4FirstDns = object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
+            val all = Dns.SYSTEM.lookup(hostname)
+            if (all.size <= 1) return all
+            val v4 = all.filterIsInstance<Inet4Address>()
+            if (v4.isEmpty() || v4.size == all.size) return all
+            return v4 + all.filter { it !is Inet4Address }
+        }
+    }
 
     val httpClient: OkHttpClient
         get() = clientInstance ?: synchronized(initLock) {
             clientInstance ?: buildClient(appContext).also { clientInstance = it }
+        }
+
+    /**
+     * Dedicated HTTP/1.1 streaming client for Movies/TV/Anime (Debrid) & Live TV (IPTV).
+     * Uses its own Dispatcher & ConnectionPool so Coil posters, addon catalogs, and EPG
+     * downloads can never starve playback sockets.
+     */
+    val streamingHttpClient: OkHttpClient
+        get() = streamingClientInstance ?: synchronized(initLock) {
+            streamingClientInstance ?: buildStreamingClient(forceHttp11 = true).also {
+                streamingClientInstance = it
+            }
+        }
+
+    /**
+     * Dedicated HTTP/2 + HTTP/1.1 streaming client for YouTube (googlevideo.com).
+     */
+    val youtubeStreamingHttpClient: OkHttpClient
+        get() = youtubeStreamingClientInstance ?: synchronized(initLock) {
+            youtubeStreamingClientInstance ?: buildStreamingClient(forceHttp11 = false).also {
+                youtubeStreamingClientInstance = it
+            }
         }
 
     fun configure(context: Context) {
@@ -67,12 +112,32 @@ object NetworkClient {
     fun rebuildForDnsChange() {
         synchronized(initLock) {
             clientInstance = null
+            streamingClientInstance = null
+            youtubeStreamingClientInstance = null
         }
         warmupAsync()
     }
 
+    private fun buildStreamingClient(forceHttp11: Boolean): OkHttpClient {
+        val dispatcher = Dispatcher().apply {
+            maxRequests = 16
+            maxRequestsPerHost = 8
+        }
+        val builder = httpClient.newBuilder()
+            .dispatcher(dispatcher)
+            .connectionPool(ConnectionPool(4, 30, TimeUnit.SECONDS))
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(25, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+        if (forceHttp11) {
+            builder.protocols(listOf(Protocol.HTTP_1_1))
+        }
+        return builder.build()
+    }
+
     private fun buildClient(context: Context): OkHttpClient {
         val baseBuilder = OkHttpClient.Builder()
+            .dns(ipv4FirstDns)
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(25, TimeUnit.SECONDS)
             .followRedirects(true)

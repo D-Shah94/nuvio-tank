@@ -10,8 +10,11 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 
 /**
- * TV-safe RecyclerView that stops fast D-pad scrolling from leaking focus
- * into the left navigation rail while keeping intentional cross-row and left-edge navigation intact.
+ * TV-safe RecyclerView that:
+ * - Prevents fast-hold D-pad scrolling from leaking focus into the left sidebar or outrunning layout
+ * - Uses adapter-position top-edge detection (immune to 5dp item margins breaking `canScrollVertically(-1)`)
+ * - Routes DPAD_UP from ANY column in Row 0 directly to an explicit `topFocusTarget` header control
+ * - Routes DPAD_LEFT from the true left edge cleanly to `onLeftEdgeTarget` (sidebar unlock)
  */
 class TvSafeRecyclerView @JvmOverloads constructor(
     context: Context,
@@ -22,17 +25,23 @@ class TvSafeRecyclerView @JvmOverloads constructor(
     /** Optional predicate returning true when a focus candidate belongs to the left sidebar. */
     var isSidebarView: ((View) -> Boolean)? = null
 
-    /** Allow D-pad UP at the very top row to move focus to a filter bar above the list. */
+    /** Allow D-pad UP at Row 0 to move focus up to a header/filter bar above the list. */
     var allowFocusOutTop: Boolean = true
 
-    /** Allow D-pad DOWN at the very bottom row to leave a vertical list (default false to prevent wrap/escape). */
+    /** Explicit view to focus when pressing DPAD_UP from Row 0 (solves right-aligned header buttons). */
+    var topFocusTarget: (() -> View?)? = null
+
+    /** Optional provider returning the sidebar view when intentionally pressing DPAD_LEFT at the left edge. */
+    var onLeftEdgeTarget: (() -> View?)? = null
+
+    /** Allow D-pad DOWN at the very bottom row to leave a vertical list (default false to prevent escape). */
     var allowFocusOutBottom: Boolean = false
 
     /** Block D-pad RIGHT from escaping past the right edge of the list/grid. */
     var trapRightEdge: Boolean = true
 
     /** Minimum ms between repeated D-pad events while holding a direction button (single taps stay 0ms). */
-    var keyRepeatThrottleMs: Long = 65L
+    var keyRepeatThrottleMs: Long = 110L
 
     private var lastRepeatHandledAt = 0L
 
@@ -56,26 +65,43 @@ class TvSafeRecyclerView @JvmOverloads constructor(
 
     override fun focusSearch(focused: View?, direction: Int): View? {
         if (focused == null) return super.focusSearch(null, direction)
-        val candidate = super.focusSearch(focused, direction)
-        val candidateInside = isDescendant(candidate)
         val lm = layoutManager
         val isHorizontalRow = lm is LinearLayoutManager &&
             lm !is GridLayoutManager &&
             lm.orientation == HORIZONTAL
+
+        // Explicit top-edge escape for vertical lists/grids (immune to item top margins & right-aligned headers)
+        if (direction == View.FOCUS_UP && !isHorizontalRow && isAtTopEdge(focused)) {
+            if (!allowFocusOutTop) return focused
+            val explicitTop = topFocusTarget?.invoke()?.takeIf { it.isShown && it.isFocusable }
+            if (explicitTop != null) return explicitTop
+        }
+
+        // Explicit left-edge escape to sidebar when at column 0 / horizontal item 0
+        if (direction == View.FOCUS_LEFT && isAtLeftEdge(focused)) {
+            val leftTarget = onLeftEdgeTarget?.invoke()?.takeIf { it.isShown && it.isFocusable }
+            if (leftTarget != null) return leftTarget
+        }
+
+        val candidate = super.focusSearch(focused, direction)
+        val candidateInside = isDescendant(candidate)
 
         when (direction) {
             View.FOCUS_DOWN -> {
                 if (candidate != null && isSidebarView?.invoke(candidate) == true) return focused
                 if (!isHorizontalRow) {
                     if (candidate == null) return focused
-                    if (!candidateInside && (canScrollVertically(1) || !allowFocusOutBottom)) return focused
+                    if (!candidateInside && (!allowFocusOutBottom || !isAtBottomEdge(focused))) return focused
                 }
             }
             View.FOCUS_UP -> {
                 if (candidate != null && isSidebarView?.invoke(candidate) == true) return focused
                 if (!isHorizontalRow) {
-                    if (!candidateInside && canScrollVertically(-1)) return focused
-                    if (!candidateInside && !allowFocusOutTop) return focused
+                    if (!isAtTopEdge(focused)) {
+                        if (!candidateInside) return focused
+                    } else if (!candidateInside && !allowFocusOutTop) {
+                        return focused
+                    }
                 }
             }
             View.FOCUS_RIGHT -> {
@@ -95,6 +121,33 @@ class TvSafeRecyclerView @JvmOverloads constructor(
             current = current.parent as? View
         }
         return false
+    }
+
+    private fun isAtTopEdge(focused: View): Boolean {
+        val child = findContainingItemView(focused) ?: return true
+        val pos = getChildAdapterPosition(child)
+        if (pos == NO_POSITION) return false
+        return when (val lm = layoutManager) {
+            is GridLayoutManager -> pos < lm.spanCount
+            is LinearLayoutManager -> if (lm.orientation == VERTICAL) pos == 0 else true
+            else -> pos == 0
+        }
+    }
+
+    private fun isAtBottomEdge(focused: View): Boolean {
+        val total = adapter?.itemCount ?: 0
+        if (total <= 0) return true
+        val child = findContainingItemView(focused) ?: return true
+        val pos = getChildAdapterPosition(child)
+        if (pos == NO_POSITION) return false
+        return when (val lm = layoutManager) {
+            is GridLayoutManager -> {
+                val lastRowStart = ((total - 1) / lm.spanCount) * lm.spanCount
+                pos >= lastRowStart
+            }
+            is LinearLayoutManager -> if (lm.orientation == VERTICAL) pos >= total - 1 else true
+            else -> pos >= total - 1
+        }
     }
 
     private fun isAtLeftEdge(focused: View): Boolean {

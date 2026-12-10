@@ -20,7 +20,7 @@ object MediaClassifier {
     private val japaneseLangRegex = Regex("\\b(ja|jp|jpn|japanese)\\b", RegexOption.IGNORE_CASE)
     private val japanCountryRegex = Regex("\\b(japan|jp|jpn)\\b", RegexOption.IGNORE_CASE)
     private val uhdRegex = Regex(
-        "\\b(4K|UHD|2160P|HDR10\\+?|HDR|DOLBY\\s*VISION|HEVC\\s*10|H\\.?265\\s*10)\\b",
+        "\\b(4K|8K|UHD|FUHD|2160P|4320P|HDR10\\+?|HDR|DOLBY\\s*VISION|HEVC\\s*10|H\\.?265\\s*10)\\b",
         RegexOption.IGNORE_CASE
     )
 

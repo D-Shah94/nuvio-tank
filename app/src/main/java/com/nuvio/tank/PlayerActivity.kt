@@ -49,6 +49,7 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.extractor.DefaultExtractorsFactory
 import java.io.File
 import kotlin.math.roundToLong
@@ -94,6 +95,7 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
     private lateinit var topAudioBtn: Button
     private lateinit var topStreamsBtn: Button
     private lateinit var topChannelsBtn: Button
+    private lateinit var topFavBtn: Button
     private lateinit var topInfoBtn: Button
     private lateinit var topMenuBtn: Button
 
@@ -206,8 +208,13 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
-        // Reclaim poster memory cache before ExoPlayer allocates its buffer pool on 1 GB RAM
+        // Reclaim poster memory cache (& Live TV cache for VOD/YT) before ExoPlayer allocates its buffer pool on 1 GB RAM
         runCatching { Coil.imageLoader(this).memoryCache?.clear() }
+        val launchingLive = intent.getBooleanExtra("isLiveTv", false) ||
+            intent.getStringExtra("type") == "live"
+        if (!launchingLive) {
+            LiveTvEngine.clearCache()
+        }
 
         appVolumePercent = TankStorage.getSettings(this).appVolumePercent.coerceIn(0, 200)
         if (appVolumePercent > 0) preMuteVolume = appVolumePercent
@@ -560,6 +567,7 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
         topAudioBtn = makeTopPill("Audio") { openQuickMenu(MenuPage.AUDIO) }
         topStreamsBtn = makeTopPill("Streams") { openQuickMenu(MenuPage.STREAMS) }
         topChannelsBtn = makeTopPill("Channels") { openQuickMenu(MenuPage.CHANNELS) }
+        topFavBtn = makeTopPill("☆ Favorite") { toggleCurrentLiveFavorite() }
         topInfoBtn = makeTopPill("Info") { toggleStreamInfoOverlay() }
         topMenuBtn = makeTopPill("Menu ☰") { openQuickMenu(MenuPage.ROOT) }
 
@@ -567,6 +575,7 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
         topOverlayBar.addView(topAudioBtn)
         topOverlayBar.addView(topStreamsBtn)
         topOverlayBar.addView(topChannelsBtn)
+        topOverlayBar.addView(topFavBtn)
         topOverlayBar.addView(topInfoBtn)
         topOverlayBar.addView(topMenuBtn)
         root.addView(topOverlayBar)
@@ -792,6 +801,26 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
         topSubsBtn.visibility = if (isLiveTv) View.GONE else View.VISIBLE
         topStreamsBtn.visibility = if (streams.size > 1) View.VISIBLE else View.GONE
         topChannelsBtn.visibility = if (isLiveTv && liveChannels.size > 1) View.VISIBLE else View.GONE
+        val curCh = if (isLiveTv) liveChannels.getOrNull(currentLiveChannelIdx) else null
+        if (curCh != null) {
+            val isFav = curCh.channelKey in TankStorage.getFavoriteChannels(this)
+            topFavBtn.visibility = View.VISIBLE
+            topFavBtn.text = if (isFav) "★ Favorited" else "☆ Favorite"
+            topFavBtn.setTextColor(if (isFav) ThemeColors.BADGE_WARN_TEXT else ThemeColors.TEXT_PRIMARY)
+        } else {
+            topFavBtn.visibility = View.GONE
+        }
+    }
+
+    private fun toggleCurrentLiveFavorite(): Boolean {
+        val curCh = liveChannels.getOrNull(currentLiveChannelIdx) ?: return false
+        val added = TankStorage.toggleFavoriteChannel(this, curCh.channelKey)
+        updateTopBarVisibility()
+        UiHelpers.showQuickToast(
+            this,
+            if (added) "★ Added ${curCh.name} to Favorites" else "Removed ${curCh.name} from Favorites"
+        )
+        return added
     }
 
     private fun showYouTubeLoadingSplash(title: String, thumbUrl: String?) {
@@ -858,12 +887,13 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
             focused === topAudioBtn ||
             focused === topStreamsBtn ||
             focused === topChannelsBtn ||
+            focused === topFavBtn ||
             focused === topInfoBtn ||
             focused === topMenuBtn
     }
 
     private fun focusFirstVisibleTopPill() {
-        listOf(topSubsBtn, topAudioBtn, topStreamsBtn, topChannelsBtn, topInfoBtn, topMenuBtn)
+        listOf(topSubsBtn, topAudioBtn, topStreamsBtn, topChannelsBtn, topFavBtn, topInfoBtn, topMenuBtn)
             .firstOrNull { it.visibility == View.VISIBLE }
             ?.requestFocus()
     }
@@ -1006,23 +1036,35 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
 
         releasePlayerOnly()
 
-        // Dedicated HTTP/1.1 streaming client avoids Android 5.1 Conscrypt HTTP/2 flow-control stalls on Debrid CDNs
-        val streamHttpClient = NetworkClient.httpClient.newBuilder()
-            .protocols(listOf(Protocol.HTTP_1_1))
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
-            .retryOnConnectionFailure(true)
-            .build()
+        // Isolated streaming OkHttpClient (own Dispatcher + ConnectionPool + IPv4-first DNS)
+        // YouTube adaptive URLs are wrapped in 2 MB Range chunks to bypass googlevideo.com throttling
+        val isYouTubeStream = stream.isYouTube || contentType == "youtube" ||
+            url.contains("googlevideo.com", ignoreCase = true)
+        val streamHttpClient = if (isYouTubeStream) {
+            NetworkClient.youtubeStreamingHttpClient
+        } else {
+            NetworkClient.streamingHttpClient
+        }
         val okHttpFactory = OkHttpDataSource.Factory(streamHttpClient).apply {
+            val hasCustomUa = stream.headers.keys.any { it.equals("User-Agent", ignoreCase = true) }
+            if (!hasCustomUa) {
+                setUserAgent("Mozilla/5.0 (Linux; Android 5.1; AFTM) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+            }
             if (stream.headers.isNotEmpty()) setDefaultRequestProperties(stream.headers)
         }
-        val dataSourceFactory = DefaultDataSource.Factory(this, okHttpFactory)
+        val httpFactory = if (isYouTubeStream) {
+            ChunkedYouTubeDataSource.Factory(okHttpFactory)
+        } else {
+            okHttpFactory
+        }
+        val dataSourceFactory = DefaultDataSource.Factory(this, httpFactory)
 
         val extractorsFactory = DefaultExtractorsFactory()
             .setTsExtractorFlags(DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES)
             .setTsExtractorTimestampSearchBytes(188 * 1200)
 
         val msFactory = DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)
+            .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(6))
         mediaSourceFactory = msFactory
 
         val settings = TankStorage.getSettings(this)
@@ -1074,20 +1116,20 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
             parameters = builder.build()
         }
 
-        // Split buffer profiles for 1 GB RAM / API 22:
-        // - Live TV uses a leaner live-edge buffer for faster channel zapping and recovery
-        // - VOD/YouTube caps ART heap byte[] pool at 16 MB + 3s back-buffer to prevent GC stutter
+        // Stable buffer profiles tuned for 1 GB RAM / API 22 without rebuffer-oscillation loops:
+        // - Live TV: 12s..25s buffer (16 MB cap, 2.5s start / 4.5s rebuffer) absorbs IPTV HLS/TS jitter
+        // - VOD/YouTube: 20s..45s buffer (24 MB cap, 2.5s start / 5.0s rebuffer, 3s back-buffer)
         val loadControl = if (isLiveTv) {
             DefaultLoadControl.Builder()
-                .setBufferDurationsMs(6_000, 15_000, 1_500, 2_500)
-                .setTargetBufferBytes(10 * 1024 * 1024)
+                .setBufferDurationsMs(12_000, 25_000, 2_500, 4_500)
+                .setTargetBufferBytes(16 * 1024 * 1024)
                 .setBackBuffer(0, false)
                 .setPrioritizeTimeOverSizeThresholds(false)
                 .build()
         } else {
             DefaultLoadControl.Builder()
-                .setBufferDurationsMs(15_000, 35_000, 1_500, 3_000)
-                .setTargetBufferBytes(16 * 1024 * 1024)
+                .setBufferDurationsMs(20_000, 45_000, 2_500, 5_000)
+                .setTargetBufferBytes(24 * 1024 * 1024)
                 .setBackBuffer(3_000, false)
                 .setPrioritizeTimeOverSizeThresholds(false)
                 .build()
@@ -2044,10 +2086,24 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
                 if (!isLiveTv) {
                     addBtn("root_speed", "Playback Speed  (${currentSpeed}x)  ▸") { renderMenuPage(MenuPage.SPEED) }
                 }
-                if (isLiveTv && liveChannels.size > 1) {
-                    addBtn("root_channels", "Switch Channel  (${currentLiveChannelIdx + 1}/${liveChannels.size})  ▸") {
-                        syncChannelMenuToCurrent()
-                        renderMenuPage(MenuPage.CHANNELS)
+                if (isLiveTv) {
+                    val curCh = liveChannels.getOrNull(currentLiveChannelIdx)
+                    if (curCh != null) {
+                        val isFav = curCh.channelKey in TankStorage.getFavoriteChannels(this)
+                        addBtn(
+                            "root_live_fav",
+                            if (isFav) "★ Remove Channel from Favorites" else "☆ Add Channel to Favorites",
+                            highlight = isFav
+                        ) {
+                            toggleCurrentLiveFavorite()
+                            renderMenuPage(MenuPage.ROOT, preserveFocusKey = "root_live_fav")
+                        }
+                    }
+                    if (liveChannels.size > 1) {
+                        addBtn("root_channels", "Switch Channel  (${currentLiveChannelIdx + 1}/${liveChannels.size})  ▸") {
+                            syncChannelMenuToCurrent()
+                            renderMenuPage(MenuPage.CHANNELS)
+                        }
                     }
                 }
                 if (streams.size > 1) {
@@ -2497,6 +2553,17 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
 
                 addHeader("Channels (${entries.size}) • Pg ${safePage + 1}/$totalPages")
                 addBtn("back", "← Back") { renderMenuPage(MenuPage.ROOT) }
+                liveChannels.getOrNull(currentLiveChannelIdx)?.let { curCh ->
+                    val isFav = curCh.channelKey in TankStorage.getFavoriteChannels(this)
+                    addBtn(
+                        "ch_cur_fav",
+                        if (isFav) "★ Favorited: ${curCh.name.take(24)} (Remove)" else "☆ Favorite: ${curCh.name.take(24)}",
+                        highlight = isFav
+                    ) {
+                        toggleCurrentLiveFavorite()
+                        renderMenuPage(MenuPage.CHANNELS, preserveFocusKey = "ch_cur_fav")
+                    }
+                }
                 addBtn("ch_group", "Group: ${channelMenuGroup.take(26)}  ▾") {
                     val favs = TankStorage.getFavoriteChannels(this)
                     val recents = TankStorage.getRecentChannels(this)

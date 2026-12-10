@@ -682,7 +682,7 @@ class PhoneConfigServer(
                 <a class="tab active" href="/">⚙ Setup & Addons</a>
               </div>
               <h2>Nuvio Tank Local Dashboard</h2>
-              <div class="sub">v0.8.1 • LAN Remote, IPTV EPG, Kaptain Collections Import, Subtitle Fonts & File Backup</div>
+              <div class="sub">v0.8.2 • LAN Remote, IPTV EPG, Kaptain Collections Import, Subtitle Fonts & File Backup</div>
               ${if (statusMsg.isNotBlank()) "<div class='msg'>${escapeHtml(statusMsg)}</div>" else ""}
 
               <h3>▶ Play on TV Now (Remote Cast)</h3>
