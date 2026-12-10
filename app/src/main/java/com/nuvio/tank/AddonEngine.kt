@@ -80,6 +80,51 @@ data class ExternalSubtitle(
 
 object AddonEngine {
 
+    // Hoisted compiled Regexes (avoids ~3,000 Pattern compilations per stream fetch on Cortex-A7)
+    private val RX_NON_ALNUM = Regex("[^a-z0-9]+")
+    private val RX_START_YEAR = Regex("^(\\d{4})")
+    private val RX_RUNTIME_HM = Regex("(\\d+)\\s*h(?:ours?|rs?)?\\s*(\\d+)?\\s*m?")
+    private val RX_RUNTIME_MIN = Regex("(\\d+)\\s*min")
+    private val RX_RUNTIME_NUM = Regex("^\\s*(\\d+)\\s*$")
+    private val RX_SUB_PREFIX = Regex("^(?:subtitles?|subs?|cc)\\s*[:\\-]", RegexOption.IGNORE_CASE)
+    private val RX_SUB_EMOJI_SEG = Regex("💬[^•|\\n]*")
+    private val RX_SUB_INLINE = Regex("(?:subtitles?|subs?)\\s*[:=][^•|\\n]*", RegexOption.IGNORE_CASE)
+    private val RX_SIZE = Regex("(\\d+(?:\\.\\d+)?)\\s*(gb|gib|mb|mib)", RegexOption.IGNORE_CASE)
+    private val RX_RES_4K = Regex("\\b(2160p|4k|uhd)\\b")
+    private val RX_RES_1080 = Regex("\\b1080p\\b")
+    private val RX_RES_720 = Regex("\\b720p\\b")
+    private val RX_RES_480 = Regex("\\b(480p|sd)\\b")
+    private val RX_AV1 = Regex("\\bav1\\b")
+    private val RX_10BIT = Regex("\\b(10-?bit|hi10p?|main10)\\b")
+    private val RX_HDR = Regex("\\b(hdr10\\+?|hdr|dolby\\s*vision|\\bdv\\b|dovi)\\b")
+    private val RX_HEVC = Regex("\\b(hevc|x265|h\\.?265)\\b")
+    private val RX_H264 = Regex("\\b(avc|x264|h\\.?264)\\b")
+    private val RX_REMUX = Regex("\\b(remux|bdremux)\\b")
+    private val RX_TRUEHD = Regex("\\b(truehd|atmos)\\b")
+    private val RX_DTS = Regex("\\b(dts-?hd|dts)\\b")
+    private val RX_EAC3 = Regex("\\b(eac3|ddp|dd\\+)\\b")
+    private val RX_AC3 = Regex("\\b(ac3|dd5\\.1)\\b")
+    private val RX_FLAC = Regex("\\b(flac|opus)\\b")
+    private val RX_AAC = Regex("\\baac\\b")
+    private val RX_CAM = Regex("\\b(cam|hdcam|ts|hdts|telesync|telecine|tc|workprint|r5|scr|dvdscr)\\b")
+    private val RX_VETTED_GROUP = Regex(
+        "(?:[-\\.\\s\\[])(ntb|flux|ntg|cmrg|don|playbd|playweb|sbr|hifi|tayto|smurf|successfulcrab|peculate|monkee|kitsune|subsplease|erai-raws|mtbb|goodjobmedia)(?:[\\]\\s\\.]|$)"
+    )
+    private val RX_CLEAN_SOURCE = Regex("\\b(web[-\\.]?dl|bluray|blu-ray|bdrip|webrip)\\b")
+    private val RX_MULTI = Regex("\\b(multi|dual[-\\s]?audio|dual)\\b")
+    private val RX_ENG = Regex("\\b(eng|english)\\b")
+    private val RX_JPN = Regex("\\b(jpn|jap|japanese)\\b")
+    private val RX_PL = Regex("\\b(pol|polish|polski|lektor|dubbing\\s*pl|pl\\s*dub|dub\\s*pl|pl\\s*lektor)\\b")
+    private val RX_PL_TAG = Regex("[\\[(\\.\\-_ ]pl[\\])\\.\\-_ ]", RegexOption.IGNORE_CASE)
+    private val RX_RUS = Regex("\\b(rus|russian|mvo|dvo|avo|dub\\s*ru)\\b")
+    private val RX_ITA = Regex("\\b(ita|italian|italiano)\\b")
+    private val RX_FR = Regex("\\b(truefrench|vff|vfq|french|vostfr)\\b")
+    private val RX_ES = Regex("\\b(castellano|latino|spanish|espanol|español)\\b")
+    private val RX_DE = Regex("\\b(german|deutsch|dl\\s*ger)\\b")
+    private val RX_HI = Regex("\\b(hindi|tamil|telugu)\\b")
+    private val RX_PT = Regex("\\b(dublado|portuguese)\\b")
+    private val RX_AD = Regex("\\b(audio\\s*desc\\w*|descriptive\\s*audio|dvs|visual(?:ly)?\\s*impaired|\\[ad\\])\\b")
+
     private suspend fun getJson(url: String, timeoutSec: Long = 20L): JSONObject? = withContext(Dispatchers.IO) {
         runCatching {
             val client = if (timeoutSec == 20L) {
@@ -103,7 +148,7 @@ object AddonEngine {
 
     fun streamFingerprint(stream: StreamItem): String {
         val coreTitle = stream.title.lowercase()
-            .replace(Regex("[^a-z0-9]+"), " ")
+            .replace(RX_NON_ALNUM, " ")
             .trim()
             .take(64)
         return "${stream.addonName.lowercase()}|${stream.resolution}|${stream.codec}|${stream.sizeText}|$coreTitle"
@@ -121,7 +166,7 @@ object AddonEngine {
             }.getOrNull()
             if (parsed != null) return parsed > nowMs
         }
-        val startYear = Regex("^(\\d{4})").find(raw)?.groupValues?.get(1)?.toIntOrNull() ?: return false
+        val startYear = RX_START_YEAR.find(raw)?.groupValues?.get(1)?.toIntOrNull() ?: return false
         val currentYear = Calendar.getInstance().get(Calendar.YEAR)
         return startYear > currentYear
     }
@@ -129,15 +174,15 @@ object AddonEngine {
     fun parseRuntimeMs(runtime: String): Long {
         if (runtime.isBlank()) return 0L
         val lower = runtime.lowercase()
-        val hm = Regex("(\\d+)\\s*h(?:ours?|rs?)?\\s*(\\d+)?\\s*m?").find(lower)
+        val hm = RX_RUNTIME_HM.find(lower)
         if (hm != null) {
             val h = hm.groupValues[1].toLongOrNull() ?: 0L
             val m = hm.groupValues[2].toLongOrNull() ?: 0L
             val totalMin = (h * 60L) + m
             if (totalMin > 0L) return totalMin * 60_000L
         }
-        val mOnly = Regex("(\\d+)\\s*min").find(lower)?.groupValues?.get(1)?.toLongOrNull()
-            ?: Regex("^\\s*(\\d+)\\s*$").find(lower)?.groupValues?.get(1)?.toLongOrNull()
+        val mOnly = RX_RUNTIME_MIN.find(lower)?.groupValues?.get(1)?.toLongOrNull()
+            ?: RX_RUNTIME_NUM.find(lower)?.groupValues?.get(1)?.toLongOrNull()
         return if (mOnly != null && mOnly > 0L) mOnly * 60_000L else 0L
     }
 
@@ -332,7 +377,7 @@ object AddonEngine {
             poster = m.optString("poster").takeIf { it.isNotBlank() },
             background = m.optString("background").takeIf { it.isNotBlank() },
             description = m.optString("description", ""),
-            releaseInfo = m.optString("releaseInfo", m.optString("year", "")),
+            releaseInfo = m.optString("releaseInfo", m.optString("year", m.optString("released", ""))),
             imdbRating = m.optString("imdbRating", ""),
             runtime = m.optString("runtime", ""),
             genres = genres,
@@ -470,20 +515,18 @@ object AddonEngine {
         val cleanedLines = rawLabel.lines().mapNotNull { line ->
             val trimmed = line.trim()
             if (trimmed.isEmpty()) return@mapNotNull null
-            if (trimmed.startsWith("💬") ||
-                Regex("^(?:subtitles?|subs?|cc)\\s*[:\\-]", RegexOption.IGNORE_CASE).containsMatchIn(trimmed)
-            ) {
+            if (trimmed.startsWith("💬") || RX_SUB_PREFIX.containsMatchIn(trimmed)) {
                 return@mapNotNull null
             }
             trimmed
-                .replace(Regex("💬[^•|\\n]*"), " ")
-                .replace(Regex("(?:subtitles?|subs?)\\s*[:=][^•|\\n]*", RegexOption.IGNORE_CASE), " ")
+                .replace(RX_SUB_EMOJI_SEG, " ")
+                .replace(RX_SUB_INLINE, " ")
         }
         return cleanedLines.joinToString(" • ")
     }
 
     private fun parseSizeBytes(text: String): Pair<String, Long> {
-        val m = Regex("(\\d+(?:\\.\\d+)?)\\s*(gb|gib|mb|mib)", RegexOption.IGNORE_CASE).find(text)
+        val m = RX_SIZE.find(text)
             ?: return "" to 0L
         val value = m.groupValues[1].toDoubleOrNull() ?: return "" to 0L
         val unit = m.groupValues[2].uppercase()
@@ -510,18 +553,19 @@ object AddonEngine {
         val lower = displayText.lowercase()
 
         val resolution = when {
-            Regex("\\b(2160p|4k|uhd)\\b").containsMatchIn(lower) -> "4K"
-            Regex("\\b1080p\\b").containsMatchIn(lower) -> "1080p"
-            Regex("\\b720p\\b").containsMatchIn(lower) -> "720p"
-            Regex("\\b(480p|sd)\\b").containsMatchIn(lower) -> "480p"
+            RX_RES_4K.containsMatchIn(lower) -> "4K"
+            RX_RES_1080.containsMatchIn(lower) -> "1080p"
+            RX_RES_720.containsMatchIn(lower) -> "720p"
+            RX_RES_480.containsMatchIn(lower) -> "480p"
             else -> ""
         }
 
-        val isAv1 = Regex("\\bav1\\b").containsMatchIn(lower)
-        val is10Bit = Regex("\\b(10-?bit|hi10p?|main10)\\b").containsMatchIn(lower)
-        val isHdr = Regex("\\b(hdr10\\+?|hdr|dolby\\s*vision|\\bdv\\b|dovi)\\b").containsMatchIn(lower)
-        val isHevc = Regex("\\b(hevc|x265|h\\.?265)\\b").containsMatchIn(lower)
-        val isH264 = Regex("\\b(avc|x264|h\\.?264)\\b").containsMatchIn(lower)
+        val isAv1 = RX_AV1.containsMatchIn(lower)
+        val is10Bit = RX_10BIT.containsMatchIn(lower)
+        val isHdr = RX_HDR.containsMatchIn(lower)
+        val isHevc = RX_HEVC.containsMatchIn(lower)
+        val isH264 = RX_H264.containsMatchIn(lower)
+        val isRemux = RX_REMUX.containsMatchIn(lower)
 
         val codec = when {
             isAv1 -> "AV1"
@@ -533,16 +577,17 @@ object AddonEngine {
         }
 
         val audio = when {
-            Regex("\\b(truehd|atmos)\\b").containsMatchIn(lower) -> "TrueHD"
-            Regex("\\b(dts-?hd|dts)\\b").containsMatchIn(lower) -> "DTS"
-            Regex("\\b(eac3|ddp|dd\\+)\\b").containsMatchIn(lower) -> "DD+"
-            Regex("\\b(ac3|dd5\\.1)\\b").containsMatchIn(lower) -> "AC3"
-            Regex("\\b(flac|opus)\\b").containsMatchIn(lower) -> "FLAC/Opus"
-            Regex("\\baac\\b").containsMatchIn(lower) -> "AAC"
+            RX_TRUEHD.containsMatchIn(lower) -> "TrueHD"
+            RX_DTS.containsMatchIn(lower) -> "DTS"
+            RX_EAC3.containsMatchIn(lower) -> "DD+"
+            RX_AC3.containsMatchIn(lower) -> "AC3"
+            RX_FLAC.containsMatchIn(lower) -> "FLAC/Opus"
+            RX_AAC.containsMatchIn(lower) -> "AAC"
             else -> ""
         }
 
         val (sizeText, sizeBytes) = parseSizeBytes(displayText)
+        val gb = 1024L * 1024L * 1024L
 
         var score = 50
         var friendly = true
@@ -584,17 +629,32 @@ object AddonEngine {
             }
         }
 
+        // Fire TV Stick 2nd Gen (LY73PR) bitrate/size guard:
+        // Prefer smooth 1-10 GB 1080p WEB-DLs over 20-45 GB Blu-ray Remuxes that buffer on Wi-Fi / 1 GB RAM
+        when {
+            sizeBytes >= 25L * gb -> {
+                score -= 48
+                friendly = false
+                warnings.add("Huge file (>25 GB)")
+            }
+            isRemux || sizeBytes >= 14L * gb -> {
+                score -= 30
+                friendly = false
+                warnings.add(if (isRemux) "Remux heavy" else "High bitrate")
+            }
+            resolution == "1080p" && sizeBytes in (500L * 1024L * 1024L)..(9L * gb) -> {
+                score += 10
+            }
+        }
+
         when (audio) {
             "DD+", "AC3", "AAC" -> score += 6
             "DTS", "FLAC/Opus", "TrueHD" -> score += 4
         }
 
-        val isCamOrTs = Regex("\\b(cam|hdcam|ts|hdts|telesync|telecine|tc|workprint|r5|scr|dvdscr)\\b")
-            .containsMatchIn(lower)
-        val isVettedGroup = Regex(
-            "(?:[-\\.\\s\\[])(ntb|flux|ntg|cmrg|framestor|don|ctrlhd|d-z0n3|playbd|playweb|sbr|hifi|tayto|smurf|successfulcrab|peculate|monkee|kitsune|subsplease|erai-raws|mtbb|goodjobmedia)(?:[\\]\\s\\.]|$)"
-        ).containsMatchIn(lower)
-        val isCleanSource = Regex("\\b(web[-\\.]?dl|bluray|blu-ray|bdrip|webrip)\\b").containsMatchIn(lower)
+        val isCamOrTs = RX_CAM.containsMatchIn(lower)
+        val isVettedGroup = !isRemux && sizeBytes < 14L * gb && RX_VETTED_GROUP.containsMatchIn(lower)
+        val isCleanSource = !isRemux && RX_CLEAN_SOURCE.containsMatchIn(lower)
 
         var trashTier = ""
         when {
@@ -615,28 +675,22 @@ object AddonEngine {
         val audioScope = stripSubtitleMetadata(rawTitle)
         val audioLower = audioScope.lowercase()
 
-        val isMulti = Regex("\\b(multi|dual[-\\s]?audio|dual)\\b").containsMatchIn(audioLower)
-        val hasEng = audioScope.contains("🇬🇧") || audioScope.contains("🇺🇸") ||
-            Regex("\\b(eng|english)\\b").containsMatchIn(audioLower)
-        val hasJpn = audioScope.contains("🇯🇵") || Regex("\\b(jpn|jap|japanese)\\b").containsMatchIn(audioLower)
+        val isMulti = RX_MULTI.containsMatchIn(audioLower)
+        val hasEng = audioScope.contains("🇬🇧") || audioScope.contains("🇺🇸") || RX_ENG.containsMatchIn(audioLower)
+        val hasJpn = audioScope.contains("🇯🇵") || RX_JPN.containsMatchIn(audioLower)
 
         val foreignTags = buildList {
-            if (audioScope.contains("🇵🇱") ||
-                Regex("\\b(pol|polish|polski|lektor|dubbing\\s*pl|pl\\s*dub|dub\\s*pl|pl\\s*lektor)\\b")
-                    .containsMatchIn(audioLower) ||
-                Regex("[\\[(\\.\\-_ ]pl[\\])\\.\\-_ ]", RegexOption.IGNORE_CASE).containsMatchIn(audioScope)
-            ) add("PL")
-            if (audioScope.contains("🇷🇺") || Regex("\\b(rus|russian|mvo|dvo|avo|dub\\s*ru)\\b").containsMatchIn(audioLower)) add("RUS")
-            if (audioScope.contains("🇮🇹") || Regex("\\b(ita|italian|italiano)\\b").containsMatchIn(audioLower)) add("ITA")
-            if (audioScope.contains("🇫🇷") || Regex("\\b(truefrench|vff|vfq|french|vostfr)\\b").containsMatchIn(audioLower)) add("FR")
-            if (audioScope.contains("🇪🇸") || audioScope.contains("🇲🇽") || Regex("\\b(castellano|latino|spanish|espanol|español)\\b").containsMatchIn(audioLower)) add("ES")
-            if (audioScope.contains("🇩🇪") || Regex("\\b(german|deutsch|dl\\s*ger)\\b").containsMatchIn(audioLower)) add("DE")
-            if (audioScope.contains("🇮🇳") || Regex("\\b(hindi|tamil|telugu)\\b").containsMatchIn(audioLower)) add("HI")
-            if (audioScope.contains("🇧🇷") || audioScope.contains("🇵🇹") || Regex("\\b(dublado|portuguese)\\b").containsMatchIn(audioLower)) add("PT")
+            if (audioScope.contains("🇵🇱") || RX_PL.containsMatchIn(audioLower) || RX_PL_TAG.containsMatchIn(audioScope)) add("PL")
+            if (audioScope.contains("🇷🇺") || RX_RUS.containsMatchIn(audioLower)) add("RUS")
+            if (audioScope.contains("🇮🇹") || RX_ITA.containsMatchIn(audioLower)) add("ITA")
+            if (audioScope.contains("🇫🇷") || RX_FR.containsMatchIn(audioLower)) add("FR")
+            if (audioScope.contains("🇪🇸") || audioScope.contains("🇲🇽") || RX_ES.containsMatchIn(audioLower)) add("ES")
+            if (audioScope.contains("🇩🇪") || RX_DE.containsMatchIn(audioLower)) add("DE")
+            if (audioScope.contains("🇮🇳") || RX_HI.containsMatchIn(audioLower)) add("HI")
+            if (audioScope.contains("🇧🇷") || audioScope.contains("🇵🇹") || RX_PT.containsMatchIn(audioLower)) add("PT")
         }
 
-        val isExplicitAd = Regex("\\b(audio\\s*desc\\w*|descriptive\\s*audio|dvs|visual(?:ly)?\\s*impaired|\\[ad\\])\\b")
-            .containsMatchIn(audioLower)
+        val isExplicitAd = RX_AD.containsMatchIn(audioLower)
 
         var langBadge = ""
         if (skipAd && isExplicitAd) {

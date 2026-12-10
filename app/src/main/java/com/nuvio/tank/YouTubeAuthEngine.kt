@@ -40,7 +40,7 @@ object YouTubeAuthEngine {
                 deviceCode = "",
                 userCode = "",
                 verificationUrl = "",
-                error = "Add your Google TV OAuth Client ID & Secret on the Phone Companion (Account & Addons QR) first."
+                error = "Add your Google TV OAuth Client ID & Secret on the Local Phone Dashboard (Settings → Accounts, QR & Addons) first."
             )
 
         val body = FormBody.Builder()
@@ -235,14 +235,14 @@ object YouTubeAuthEngine {
                 // TVHTML5 returns tileRenderer; fallback renderers cover playlist/history responses
                 node.optJSONObject("tileRenderer")?.let { tile ->
                     parseTileRenderer(tile)?.let { item ->
-                        out.putIfAbsent(item.videoId, item)
+                        if (!out.containsKey(item.videoId)) out[item.videoId] = item
                     }
                     return
                 }
                 val directVid = node.optString("videoId")
                 if (directVid.length == 11 && (node.has("title") || node.has("headline"))) {
                     parseStandardVideoRenderer(node, directVid)?.let { item ->
-                        out.putIfAbsent(item.videoId, item)
+                        if (!out.containsKey(item.videoId)) out[item.videoId] = item
                     }
                     return
                 }

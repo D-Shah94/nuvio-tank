@@ -17,14 +17,24 @@ object MediaClassifier {
 
     private val animeIdPrefixes = listOf("kitsu:", "mal:", "anilist:", "anidb:")
     private val japaneseScriptRegex = Regex("[\\u3040-\\u30FF\\u4E00-\\u9FFF]")
+    private val japaneseLangRegex = Regex("\\b(ja|jp|jpn|japanese)\\b", RegexOption.IGNORE_CASE)
+    private val japanCountryRegex = Regex("\\b(japan|jp|jpn)\\b", RegexOption.IGNORE_CASE)
     private val uhdRegex = Regex(
         "\\b(4K|UHD|2160P|HDR10\\+?|HDR|DOLBY\\s*VISION|HEVC\\s*10|H\\.?265\\s*10)\\b",
         RegexOption.IGNORE_CASE
     )
 
     /**
+     * Returns true for episodic content types ("series" and "anime") or any title with parsed episodes.
+     */
+    fun isSeriesLike(type: String?, hasEpisodes: Boolean = false): Boolean {
+        if (hasEpisodes) return true
+        return type.equals("series", ignoreCase = true) || type.equals("anime", ignoreCase = true)
+    }
+
+    /**
      * Detects both anime movies and anime series using ID prefixes (AIOMetadata/Kitsu/MAL),
-     * genre tags, and Japanese origin signals.
+     * genre tags, and Japanese origin signals (including multi-value Cinemeta fields like "Japanese, English").
      */
     fun isAnime(
         itemId: String?,
@@ -42,11 +52,10 @@ object MediaClassifier {
         if (lowerGenres.any { it == "anime" }) return true
         if (lowerGenres.none { it == "animation" }) return false
 
-        val lang = originalLanguage?.lowercase()?.trim().orEmpty()
-        val ctry = country?.lowercase()?.trim().orEmpty()
-        return lang in setOf("ja", "jp", "jpn", "japanese") ||
-            ctry.contains("japan") ||
-            ctry == "jp" ||
+        val lang = originalLanguage?.trim().orEmpty()
+        val ctry = country?.trim().orEmpty()
+        return (lang.isNotBlank() && japaneseLangRegex.containsMatchIn(lang)) ||
+            (ctry.isNotBlank() && japanCountryRegex.containsMatchIn(ctry)) ||
             (title != null && japaneseScriptRegex.containsMatchIn(title))
     }
 

@@ -257,6 +257,7 @@ object YouTubeEngine {
             val bestAudio = pickBestAudio(info.audioStreams, settings.preferredAudioLang, settings.skipAudioDescription)
 
             // 3. Hardware-friendly H.264 (avc1) video-only streams merged with bestAudio
+            // MT8127D priority: 1080p <=30fps -> 720p (<=60fps) -> 1080p60 -> lower resolutions
             if (bestAudio != null && bestAudio.isUrl && bestAudio.content.startsWith("http")) {
                 val h264Adaptive = info.videoOnlyStreams
                     .filter { v ->
@@ -267,9 +268,17 @@ object YouTubeEngine {
                     .sortedWith(
                         compareByDescending<org.schabi.newpipe.extractor.stream.VideoStream> {
                             it.codec.orEmpty().contains("avc", true)
-                        }.thenByDescending { it.height }.thenBy { it.fps > 30 }
+                        }.thenBy { v ->
+                            when {
+                                v.height >= 1000 && v.fps <= 30 -> 0 // Best: 1080p30
+                                v.height in 700..999 && v.fps <= 30 -> 1 // Smooth: 720p30
+                                v.height in 700..999 -> 2 // Smooth: 720p60
+                                v.height >= 1000 -> 3 // Heavy on MT8127D: 1080p60 (selectable in Streams)
+                                else -> 4
+                            }
+                        }.thenByDescending { it.height }
                     )
-                    .distinctBy { it.height }
+                    .distinctBy { "${it.height}_${if (it.fps > 30) 60 else 30}" }
 
                 h264Adaptive.forEach { v ->
                     val res = if (v.height > 0) "${v.height}p" else v.resolution

@@ -575,7 +575,7 @@ class DetailActivity : AppCompatActivity() {
                 addChip(detail.meta.runtime)
                 detail.meta.genres.take(2).forEach { addChip(it, ThemeColors.BADGE_INFO, ThemeColors.BADGE_INFO_TEXT) }
 
-                if (type == "series" && detail.episodes.isNotEmpty()) {
+                if (MediaClassifier.isSeriesLike(type, detail.episodes.isNotEmpty()) && detail.episodes.isNotEmpty()) {
                     allEpisodes = detail.episodes
                     seasons = allEpisodes.map { it.season }.distinct().sorted()
 
@@ -711,7 +711,7 @@ class DetailActivity : AppCompatActivity() {
         val addons = TankStorage.getAddons(this)
             .filter { it.manifestUrl != TankStorage.DEFAULT_CINEMETA && it.hasStreams }
         if (addons.isEmpty()) {
-            streamStatusTv.text = "No stream addons installed — go to Account & Addons."
+            streamStatusTv.text = "No stream addons installed — go to Settings → Accounts, QR & Addons."
             return
         }
         isFetchingStreams = true
@@ -724,7 +724,7 @@ class DetailActivity : AppCompatActivity() {
 
         val ep = selectedEpisode
         val imdbLookupId = resolvedImdbId?.takeIf { it.startsWith("tt", ignoreCase = true) }?.let { tt ->
-            if (type == "series" && ep != null && ep.season > 0 && ep.episode > 0) "$tt:${ep.season}:${ep.episode}"
+            if (MediaClassifier.isSeriesLike(type, allEpisodes.isNotEmpty()) && ep != null && ep.season > 0 && ep.episode > 0) "$tt:${ep.season}:${ep.episode}"
             else tt
         }
 
@@ -808,31 +808,36 @@ class DetailActivity : AppCompatActivity() {
         val stream = streamList.getOrNull(index) ?: return
 
         if (stream.url.isNullOrBlank() && !stream.ytId.isNullOrBlank()) {
-            UiHelpers.showQuickToast(this, "Resolving YouTube stream...")
-            scope.launch {
-                val resolved = YouTubeEngine.resolvePlayback(this@DetailActivity, stream.ytId)
-                if (resolved.streams.isEmpty()) {
-                    if (!SmartTubeHelper.openVideoInClient(this@DetailActivity, stream.ytId)) {
-                        UiHelpers.showQuickToast(this@DetailActivity, "Could not resolve YouTube stream", long = true)
-                    }
-                    return@launch
-                }
+            val ytId = stream.ytId
+            val cached = YouTubeStreamPrefetcher.peekFresh(ytId)
+            if (cached != null && cached.streams.isNotEmpty()) {
                 val sessionId = PlaybackSessionStore.put(
-                    streams = resolved.streams,
-                    externalSubs = resolved.subtitles,
-                    youtubeVideoId = resolved.videoId,
-                    relatedYouTubeVideos = resolved.relatedVideos
+                    streams = cached.streams,
+                    externalSubs = cached.subtitles,
+                    youtubeVideoId = cached.videoId,
+                    relatedYouTubeVideos = cached.relatedVideos
                 )
                 startActivity(
-                    Intent(this@DetailActivity, PlayerActivity::class.java)
+                    Intent(this, PlayerActivity::class.java)
                         .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                         .putExtra("sessionId", sessionId)
                         .putExtra("contentId", contentId)
                         .putExtra("type", "youtube")
                         .putExtra("contentName", contentName)
-                        .putExtra("displayTitle", resolved.title)
-                        .putExtra("isLiveTv", resolved.isLive)
+                        .putExtra("displayTitle", cached.title)
+                        .putExtra("isLiveTv", cached.isLive)
                         .putExtra("streamIndex", 0)
+                )
+            } else {
+                startActivity(
+                    Intent(this, PlayerActivity::class.java)
+                        .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                        .putExtra("contentId", contentId)
+                        .putExtra("type", "youtube")
+                        .putExtra("contentName", contentName)
+                        .putExtra("displayTitle", contentName)
+                        .putExtra("pendingYoutubeVideoId", ytId)
+                        .putExtra("pendingYoutubeThumb", contentPoster ?: "https://i.ytimg.com/vi/$ytId/hqdefault.jpg")
                 )
             }
             return
@@ -860,7 +865,7 @@ class DetailActivity : AppCompatActivity() {
             return
         }
 
-        val savedPos = if (type == "series") {
+        val savedPos = if (MediaClassifier.isSeriesLike(type, allEpisodes.isNotEmpty())) {
             epProgressMap[selectedVideoId]?.takeUnless { it.isCompleted }?.positionMs ?: 0L
         } else {
             TankStorage.getProgressForContent(this, contentId)?.takeUnless { it.isCompleted }?.positionMs ?: 0L
@@ -978,8 +983,12 @@ class DetailActivity : AppCompatActivity() {
             notifyDataSetChanged()
         }
 
-        class VH(val card: LinearLayout, val badgeRow: LinearLayout, val titleTv: TextView) :
-            RecyclerView.ViewHolder(card)
+        class VH(
+            val card: LinearLayout,
+            val badgeRow: LinearLayout,
+            val badgePool: List<TextView>,
+            val titleTv: TextView
+        ) : RecyclerView.ViewHolder(card)
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
             val ctx = parent.context
@@ -1001,6 +1010,15 @@ class DetailActivity : AppCompatActivity() {
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply { bottomMargin = UiHelpers.dp(ctx, 5) }
             }
+            val badgePool = List(8) {
+                UiHelpers.makeBadge(ctx, "", ThemeColors.BG_RAIL, ThemeColors.TEXT_PRIMARY).apply {
+                    visibility = View.GONE
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { rightMargin = UiHelpers.dp(ctx, 5) }
+                }.also { badgeRow.addView(it) }
+            }
             val titleTv = TextView(ctx).apply {
                 setTextColor(ThemeColors.TEXT_PRIMARY)
                 textSize = 12f
@@ -1009,25 +1027,22 @@ class DetailActivity : AppCompatActivity() {
             }
             card.addView(badgeRow)
             card.addView(titleTv)
-            return VH(card, badgeRow, titleTv)
+            return VH(card, badgeRow, badgePool, titleTv)
         }
 
         override fun getItemCount(): Int = items.size
 
         override fun onBindViewHolder(holder: VH, position: Int) {
             val s = items[position]
-            val ctx = holder.card.context
-            holder.badgeRow.removeAllViews()
+            var badgeIdx = 0
 
             fun addTag(label: String, bg: Int, fg: Int) {
-                if (label.isBlank()) return
-                val tv = UiHelpers.makeBadge(ctx, label, bg, fg).apply {
-                    layoutParams = LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT
-                    ).apply { rightMargin = UiHelpers.dp(ctx, 5) }
-                }
-                holder.badgeRow.addView(tv)
+                if (label.isBlank() || badgeIdx >= holder.badgePool.size) return
+                val tv = holder.badgePool[badgeIdx++]
+                tv.text = label
+                tv.setTextColor(fg)
+                (tv.background as? android.graphics.drawable.GradientDrawable)?.setColor(bg)
+                tv.visibility = View.VISIBLE
             }
 
             if (s.isLastUsed) {
@@ -1062,6 +1077,10 @@ class DetailActivity : AppCompatActivity() {
             addTag(s.codec, ThemeColors.BG_RAIL, ThemeColors.TEXT_PRIMARY)
             addTag(s.audio, ThemeColors.BG_RAIL, ThemeColors.TEXT_SECONDARY)
             addTag(s.sizeText, ThemeColors.BG_RAIL, ThemeColors.ACCENT)
+
+            for (i in badgeIdx until holder.badgePool.size) {
+                holder.badgePool[i].visibility = View.GONE
+            }
 
             holder.titleTv.text = "[${s.addonName}] ${s.title}"
             holder.card.setOnClickListener { onClick(position) }

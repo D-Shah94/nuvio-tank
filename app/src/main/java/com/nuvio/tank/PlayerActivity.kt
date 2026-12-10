@@ -21,6 +21,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import coil.Coil
 import coil.load
 import androidx.annotation.OptIn
 import androidx.appcompat.app.AppCompatActivity
@@ -130,6 +131,8 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
     private var isLiveTv = false
     private var isAnimeTitle = false
     private var animeAudioPromptShown = false
+    private var sessionAnimeAudioLang: String? = null
+    private var openedForAnimeAudioPrompt = false
     private var youtubeVideoId: String? = null
     private var pendingYoutubeResolveJob: Job? = null
 
@@ -202,6 +205,9 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+        // Reclaim poster memory cache before ExoPlayer allocates its buffer pool on 1 GB RAM
+        runCatching { Coil.imageLoader(this).memoryCache?.clear() }
 
         appVolumePercent = TankStorage.getSettings(this).appVolumePercent.coerceIn(0, 200)
         if (appVolumePercent > 0) preMuteVolume = appVolumePercent
@@ -306,6 +312,8 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
         imdbIdOverride = srcIntent.getStringExtra("imdbId") ?: ""
         isAnimeTitle = srcIntent.getBooleanExtra("isAnime", false)
         animeAudioPromptShown = false
+        sessionAnimeAudioLang = null
+        openedForAnimeAudioPrompt = false
         isLiveTv = srcIntent.getBooleanExtra("isLiveTv", false) || contentType == "live"
         currentStreamIdx = srcIntent.getIntExtra("streamIndex", 0)
 
@@ -335,12 +343,15 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
 
         val pendingYtId = srcIntent.getStringExtra("pendingYoutubeVideoId")
         if (streams.isEmpty() && !pendingYtId.isNullOrBlank()) {
+            releasePlayerOnly()
+            val initialTitle = displayTitle
+            val keepTrailerTitle = initialTitle.startsWith("Trailer", ignoreCase = true)
             youtubeVideoId = pendingYtId
-            titleText.text = displayTitle
+            titleText.text = initialTitle
             updateHintText()
             updateTopBarVisibility()
             showYouTubeLoadingSplash(
-                title = displayTitle,
+                title = initialTitle,
                 thumbUrl = srcIntent.getStringExtra("pendingYoutubeThumb")
                     ?: "https://i.ytimg.com/vi/$pendingYtId/hqdefault.jpg"
             )
@@ -363,8 +374,8 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
                 }
                 contentId = "yt_${resolved.videoId}"
                 contentType = "youtube"
-                contentName = resolved.title
-                displayTitle = resolved.title
+                contentName = if (keepTrailerTitle) contentName else resolved.title
+                displayTitle = if (keepTrailerTitle) initialTitle else resolved.title
                 isLiveTv = resolved.isLive
                 youtubeVideoId = resolved.videoId
                 streams = resolved.streams
@@ -1047,7 +1058,8 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
             val builder = buildUponParameters()
                 .setExceedRendererCapabilitiesIfNecessary(true)
 
-            val targetAudioLang = MediaClassifier.effectiveAudioLang(isAnimeTitle, settings)
+            val targetAudioLang = (if (isAnimeTitle) sessionAnimeAudioLang else null)
+                ?: MediaClassifier.effectiveAudioLang(isAnimeTitle, settings)
             if (!targetAudioLang.isNullOrBlank() && targetAudioLang != "auto") {
                 builder.setPreferredAudioLanguages(*langAliases(targetAudioLang))
             }
@@ -1062,12 +1074,24 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
             parameters = builder.build()
         }
 
-        val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(20_000, 45_000, 1_500, 4_000)
-            .setTargetBufferBytes(24 * 1024 * 1024)
-            .setBackBuffer(5_000, false)
-            .setPrioritizeTimeOverSizeThresholds(false)
-            .build()
+        // Split buffer profiles for 1 GB RAM / API 22:
+        // - Live TV uses a leaner live-edge buffer for faster channel zapping and recovery
+        // - VOD/YouTube caps ART heap byte[] pool at 16 MB + 3s back-buffer to prevent GC stutter
+        val loadControl = if (isLiveTv) {
+            DefaultLoadControl.Builder()
+                .setBufferDurationsMs(6_000, 15_000, 1_500, 2_500)
+                .setTargetBufferBytes(10 * 1024 * 1024)
+                .setBackBuffer(0, false)
+                .setPrioritizeTimeOverSizeThresholds(false)
+                .build()
+        } else {
+            DefaultLoadControl.Builder()
+                .setBufferDurationsMs(15_000, 35_000, 1_500, 3_000)
+                .setTargetBufferBytes(16 * 1024 * 1024)
+                .setBackBuffer(3_000, false)
+                .setPrioritizeTimeOverSizeThresholds(false)
+                .build()
+        }
 
         val bwMeter = DefaultBandwidthMeter.Builder(this).build()
         bandwidthMeter = bwMeter
@@ -1409,11 +1433,24 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
         val audioGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }
         if (audioGroups.isEmpty()) return
 
-        val effectiveLang = MediaClassifier.effectiveAudioLang(isAnimeTitle, s)
-        val supportedCount = audioGroups.sumOf { g -> (0 until g.length).count { g.isTrackSupported(it, true) } }
-        if (effectiveLang == null && supportedCount > 1 && !animeAudioPromptShown && !quickMenuOpen) {
+        val effectiveLang = (if (isAnimeTitle) sessionAnimeAudioLang else null)
+            ?: MediaClassifier.effectiveAudioLang(isAnimeTitle, s)
+        val distinctNonAdLangs = LinkedHashSet<String>()
+        audioGroups.forEach { g ->
+            for (i in 0 until g.length) {
+                if (!g.isTrackSupported(i, true)) continue
+                val f = g.getTrackFormat(i)
+                if (s.skipAudioDescription && isAudioDescriptionOrCommentary(f)) continue
+                val normLang = f.language.orEmpty().trim().lowercase()
+                    .substringBefore("-").substringBefore("_")
+                    .ifBlank { "und_$i" }
+                distinctNonAdLangs.add(normLang)
+            }
+        }
+        if (effectiveLang == null && distinctNonAdLangs.size > 1 && !animeAudioPromptShown && !quickMenuOpen) {
             animeAudioPromptShown = true
-            UiHelpers.showQuickToast(this, "Multiple anime audio tracks — choose your preferred language")
+            openedForAnimeAudioPrompt = true
+            UiHelpers.showQuickToast(this, "Multiple anime audio languages — choose your preferred track")
             openQuickMenu(MenuPage.AUDIO)
             return
         }
@@ -1899,6 +1936,7 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
     private fun closeQuickMenu() {
         quickMenuOpen = false
         openedDirectlyToSubpage = false
+        openedForAnimeAudioPrompt = false
         quickMenuDrawer.visibility = View.GONE
     }
 
@@ -2275,13 +2313,25 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
                             val key = "aud_${gIdx}_$i"
                             addBtn(key, if (selected) "✓ $label" else label, highlight = selected, preferFocus = selected) {
                                 userManuallyPickedAudio = true
+                                if (isAnimeTitle) {
+                                    val pickedLang = fmt.language.orEmpty().trim().lowercase()
+                                        .substringBefore("-").substringBefore("_")
+                                    if (pickedLang.isNotBlank() && pickedLang != "und") {
+                                        sessionAnimeAudioLang = pickedLang
+                                    }
+                                }
                                 exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
                                     .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, i))
                                     .build()
-                                scope.launch {
-                                    delay(120)
-                                    if (quickMenuOpen && currentMenuPage == MenuPage.AUDIO) {
-                                        renderMenuPage(MenuPage.AUDIO, preserveFocusKey = key)
+                                if (openedForAnimeAudioPrompt) {
+                                    UiHelpers.showQuickToast(this, "Audio: $langName")
+                                    closeQuickMenu()
+                                } else {
+                                    scope.launch {
+                                        delay(120)
+                                        if (quickMenuOpen && currentMenuPage == MenuPage.AUDIO) {
+                                            renderMenuPage(MenuPage.AUDIO, preserveFocusKey = key)
+                                        }
                                     }
                                 }
                             }
@@ -2567,6 +2617,7 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
 
     private fun switchToRelatedYouTube(video: YouTubeVideoItem) {
         TankStorage.recordYouTubeHistory(this, video)
+        player?.pause()
         showYouTubeLoadingSplash(video.title, video.thumbnailUrl)
         pendingYoutubeResolveJob?.cancel()
         pendingYoutubeResolveJob = scope.launch {
@@ -2866,7 +2917,7 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
     }
 
     private fun findNextEpisode(): EpisodeItem? {
-        if (isLiveTv || contentType != "series" || episodes.isEmpty()) return null
+        if (isLiveTv || !MediaClassifier.isSeriesLike(contentType) || episodes.isEmpty()) return null
         val curIdx = episodes.indexOfFirst { it.id == videoId }
         if (curIdx < 0 || curIdx + 1 >= episodes.size) return null
         return episodes[curIdx + 1]
@@ -2894,9 +2945,9 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
         UiHelpers.showQuickToast(this, "Loading S${next.season}E${next.episode}...")
 
         scope.launch {
-                val nextStreams = AddonEngine.fetchStreams(
+            val nextStreams = AddonEngine.fetchStreams(
                 context = this@PlayerActivity,
-                type = "series",
+                type = contentType.ifBlank { "series" },
                 videoId = next.id,
                 isAnimeTitle = isAnimeTitle
             )

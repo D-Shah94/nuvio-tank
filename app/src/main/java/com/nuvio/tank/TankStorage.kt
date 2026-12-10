@@ -37,17 +37,38 @@ data class AddonConfig(
 }
 
 data class NuvioCollectionSource(
-    val addonId: String,
-    val type: String,
-    val catalogId: String,
-    val genre: String? = null
-)
+    val provider: String = "addon", // "addon", "tmdb", "trakt"
+    val title: String = "",
+    val addonId: String = "",
+    val type: String = "movie",
+    val catalogId: String = "",
+    val genre: String? = null,
+    val mediaType: String = "", // "MOVIE" or "TV"
+    val tmdbSourceType: String = "", // "DISCOVER", "LIST", "COMPANY", "COLLECTION"
+    val tmdbId: Long = 0L,
+    val sortBy: String = "",
+    val sortHow: String = "",
+    val traktListId: Long = 0L,
+    val filters: Map<String, String> = emptyMap()
+) {
+    val displayLabel: String
+        get() = title.ifBlank {
+            genre?.takeIf { it.isNotBlank() } ?: catalogId.ifBlank {
+                when (provider) {
+                    "tmdb" -> if (tmdbSourceType.isNotBlank()) "TMDB $tmdbSourceType" else "TMDB"
+                    "trakt" -> "Trakt List #$traktListId"
+                    else -> "Catalog"
+                }
+            }
+        }
+}
 
 data class NuvioCollectionFolder(
     val id: String,
     val title: String,
     val subtitle: String = "",
     val coverImageUrl: String? = null,
+    val hideTitle: Boolean = false,
     val sources: List<NuvioCollectionSource> = emptyList()
 )
 
@@ -92,7 +113,7 @@ data class WatchProgress(
         get() = durationMs > 0 && progressPercent >= 90
 
     val progressKey: String
-        get() = if (type == "series" && season > 0 && episode > 0) {
+        get() = if (MediaClassifier.isSeriesLike(type) && season > 0 && episode > 0) {
             "${contentId}_s${season}e${episode}"
         } else {
             contentId
@@ -180,6 +201,9 @@ object TankStorage {
     private const val LEGACY_PREFS = "nuvio_tank_prefs"
     private const val KEY_ADDONS = "addons_v2"
     private const val KEY_COLLECTIONS = "nuvio_collections_v1"
+    private const val COLLECTIONS_FILE = "nuvio_collections_v1.json"
+    private const val KEY_TMDB_API_KEY = "collections_tmdb_api_key"
+    private const val KEY_TRAKT_CLIENT_ID = "collections_trakt_client_id"
     private const val KEY_HISTORY = "watch_history"
     private const val KEY_LIBRARY = "library_items"
     private const val KEY_M3U_URL = "iptv_m3u_url"
@@ -198,8 +222,47 @@ object TankStorage {
     const val DEFAULT_CINEMETA = "https://v3-cinemeta.strem.io/manifest.json"
     const val CINEMETA_ID = "com.linvo.cinemeta"
 
+    // Thread-safe in-memory caches to eliminate main-thread JSON re-parsing on Fire OS 5
+    private val storageLock = Any()
+
+    @Volatile
+    private var cachedSettings: TankSettings? = null
+
+    @Volatile
+    private var cachedAddons: List<AddonConfig>? = null
+
+    @Volatile
+    private var cachedCollections: List<NuvioCollection>? = null
+
+    @Volatile
+    private var cachedLibrary: List<LibraryEntry>? = null
+
+    @Volatile
+    private var cachedLibraryIds: Set<String>? = null
+
+    @Volatile
+    private var cachedContinueWatching: List<WatchProgress>? = null
+
+    @Volatile
+    private var cachedLiveFavorites: Set<String>? = null
+
     private fun prefs(context: Context) =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    private fun collectionsFile(context: Context): File =
+        File(context.applicationContext.filesDir, COLLECTIONS_FILE)
+
+    private fun invalidateMemoryCaches() {
+        synchronized(storageLock) {
+            cachedSettings = null
+            cachedAddons = null
+            cachedCollections = null
+            cachedLibrary = null
+            cachedLibraryIds = null
+            cachedContinueWatching = null
+            cachedLiveFavorites = null
+        }
+    }
 
     fun catalogKey(manifestUrl: String, type: String, catalogId: String): String =
         "${manifestUrl.trim()}|${type.lowercase()}|${catalogId.trim()}"
@@ -216,84 +279,92 @@ object TankStorage {
     // --- Addons ---
 
     fun getAddons(context: Context): List<AddonConfig> {
-        val p = prefs(context)
-        val raw = p.getString(KEY_ADDONS, null)
+        cachedAddons?.let { return it }
+        synchronized(storageLock) {
+            cachedAddons?.let { return it }
+            val p = prefs(context)
+            val raw = p.getString(KEY_ADDONS, null)
 
-        if (raw.isNullOrBlank()) {
-            val oldRaw = context.getSharedPreferences(LEGACY_PREFS, Context.MODE_PRIVATE)
-                .getString("addons_json", null)
-            if (!oldRaw.isNullOrBlank()) {
-                val migrated = mutableListOf<AddonConfig>()
-                runCatching {
-                    val arr = JSONArray(oldRaw)
-                    for (i in 0 until arr.length()) {
-                        val o = arr.getJSONObject(i)
-                        val url = o.getString("url")
-                        val name = o.optString("name", "Addon")
-                        migrated.add(
-                            AddonConfig(
-                                manifestUrl = url,
-                                name = name,
-                                hasStreams = url != DEFAULT_CINEMETA,
-                                hasSubtitles = url != DEFAULT_CINEMETA,
-                                hasMeta = url == DEFAULT_CINEMETA,
-                                addonId = if (url == DEFAULT_CINEMETA) CINEMETA_ID else ""
+            if (raw.isNullOrBlank()) {
+                val oldRaw = context.applicationContext.getSharedPreferences(LEGACY_PREFS, Context.MODE_PRIVATE)
+                    .getString("addons_json", null)
+                if (!oldRaw.isNullOrBlank()) {
+                    val migrated = mutableListOf<AddonConfig>()
+                    runCatching {
+                        val arr = JSONArray(oldRaw)
+                        for (i in 0 until arr.length()) {
+                            val o = arr.getJSONObject(i)
+                            val url = o.getString("url")
+                            val name = o.optString("name", "Addon")
+                            migrated.add(
+                                AddonConfig(
+                                    manifestUrl = url,
+                                    name = name,
+                                    hasStreams = url != DEFAULT_CINEMETA,
+                                    hasSubtitles = url != DEFAULT_CINEMETA,
+                                    hasMeta = url == DEFAULT_CINEMETA,
+                                    addonId = if (url == DEFAULT_CINEMETA) CINEMETA_ID else ""
+                                )
                             )
-                        )
-                    }
-                }
-                if (migrated.isNotEmpty()) {
-                    saveAddons(context, migrated)
-                    return migrated
-                }
-            }
-            return listOf(defaultCinemeta())
-        }
-
-        val list = mutableListOf<AddonConfig>()
-        runCatching {
-            val arr = JSONArray(raw)
-            for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
-                val cats = mutableListOf<AddonCatalogDef>()
-                val cArr = o.optJSONArray("catalogs")
-                if (cArr != null) {
-                    for (j in 0 until cArr.length()) {
-                        val c = cArr.getJSONObject(j)
-                        val genres = mutableListOf<String>()
-                        val gArr = c.optJSONArray("genres")
-                        if (gArr != null) {
-                            for (g in 0 until gArr.length()) {
-                                gArr.optString(g).takeIf { it.isNotBlank() }?.let { genres.add(it) }
-                            }
                         }
-                        cats.add(
-                            AddonCatalogDef(
-                                type = c.optString("type"),
-                                id = c.optString("id"),
-                                name = c.optString("name"),
-                                genres = genres,
-                                genreRequired = c.optBoolean("genreReq", false)
-                            )
-                        )
+                    }
+                    if (migrated.isNotEmpty()) {
+                        saveAddons(context, migrated)
+                        return migrated
                     }
                 }
-                val url = o.getString("url")
-                list.add(
-                    AddonConfig(
-                        manifestUrl = url,
-                        name = o.optString("name", "Addon"),
-                        description = o.optString("desc", ""),
-                        hasStreams = o.optBoolean("hasStreams", true),
-                        hasSubtitles = o.optBoolean("hasSubtitles", false),
-                        hasMeta = o.optBoolean("hasMeta", url == DEFAULT_CINEMETA),
-                        catalogs = cats,
-                        addonId = o.optString("addonId", if (url == DEFAULT_CINEMETA) CINEMETA_ID else "")
-                    )
-                )
+                val def = listOf(defaultCinemeta())
+                cachedAddons = def
+                return def
             }
+
+            val list = mutableListOf<AddonConfig>()
+            runCatching {
+                val arr = JSONArray(raw)
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    val cats = mutableListOf<AddonCatalogDef>()
+                    val cArr = o.optJSONArray("catalogs")
+                    if (cArr != null) {
+                        for (j in 0 until cArr.length()) {
+                            val c = cArr.getJSONObject(j)
+                            val genres = mutableListOf<String>()
+                            val gArr = c.optJSONArray("genres")
+                            if (gArr != null) {
+                                for (g in 0 until gArr.length()) {
+                                    gArr.optString(g).takeIf { it.isNotBlank() }?.let { genres.add(it) }
+                                }
+                            }
+                            cats.add(
+                                AddonCatalogDef(
+                                    type = c.optString("type"),
+                                    id = c.optString("id"),
+                                    name = c.optString("name"),
+                                    genres = genres,
+                                    genreRequired = c.optBoolean("genreReq", false)
+                                )
+                            )
+                        }
+                    }
+                    val url = o.getString("url")
+                    list.add(
+                        AddonConfig(
+                            manifestUrl = url,
+                            name = o.optString("name", "Addon"),
+                            description = o.optString("desc", ""),
+                            hasStreams = o.optBoolean("hasStreams", true),
+                            hasSubtitles = o.optBoolean("hasSubtitles", false),
+                            hasMeta = o.optBoolean("hasMeta", url == DEFAULT_CINEMETA),
+                            catalogs = cats,
+                            addonId = o.optString("addonId", if (url == DEFAULT_CINEMETA) CINEMETA_ID else "")
+                        )
+                    )
+                }
+            }
+            val result = list.ifEmpty { listOf(defaultCinemeta()) }
+            cachedAddons = result
+            return result
         }
-        return list.ifEmpty { listOf(defaultCinemeta()) }
     }
 
     fun defaultCinemeta() = AddonConfig(
@@ -307,8 +378,9 @@ object TankStorage {
     )
 
     fun saveAddons(context: Context, addons: List<AddonConfig>) {
+        val snapshot = addons.toList()
         val arr = JSONArray()
-        addons.forEach { a ->
+        snapshot.forEach { a ->
             val cArr = JSONArray()
             a.catalogs.forEach { c ->
                 val gArr = JSONArray()
@@ -334,7 +406,10 @@ object TankStorage {
                     .put("catalogs", cArr)
             )
         }
-        prefs(context).edit().putString(KEY_ADDONS, arr.toString()).apply()
+        synchronized(storageLock) {
+            cachedAddons = snapshot
+            prefs(context).edit().putString(KEY_ADDONS, arr.toString()).apply()
+        }
     }
 
     fun addAddon(context: Context, rawUrl: String): AddonConfig {
@@ -504,36 +579,83 @@ object TankStorage {
         }.getOrNull()
     }
 
-    // --- Nuvio Collections (Synced from Cloud or Imported from Desktop Nuvio / Kaptain) ---
+    // --- Nuvio Collections (Compact filesDir storage + full Kaptain/Desktop Nuvio schema) ---
 
-    fun getCollections(context: Context): List<NuvioCollection> {
-        val raw = prefs(context).getString(KEY_COLLECTIONS, null) ?: return emptyList()
-        return parseCollectionsArray(raw)
+    fun getTmdbApiKey(context: Context): String =
+        prefs(context).getString(KEY_TMDB_API_KEY, "")?.trim() ?: ""
+
+    fun setTmdbApiKey(context: Context, apiKey: String) {
+        prefs(context).edit().putString(KEY_TMDB_API_KEY, apiKey.trim()).apply()
     }
 
-    fun saveCollections(context: Context, collections: List<NuvioCollection>) {
+    fun getTraktClientId(context: Context): String =
+        prefs(context).getString(KEY_TRAKT_CLIENT_ID, "")?.trim() ?: ""
+
+    fun setTraktClientId(context: Context, clientId: String) {
+        prefs(context).edit().putString(KEY_TRAKT_CLIENT_ID, clientId.trim()).apply()
+    }
+
+    fun getCollections(context: Context): List<NuvioCollection> {
+        cachedCollections?.let { return it }
+        synchronized(storageLock) {
+            cachedCollections?.let { return it }
+            val file = collectionsFile(context)
+            val raw = when {
+                file.isFile && file.length() > 2L -> runCatching { file.readText(Charsets.UTF_8) }.getOrNull()
+                else -> {
+                    // One-time migration from SharedPreferences to compact file storage
+                    val legacy = prefs(context).getString(KEY_COLLECTIONS, null)
+                    if (!legacy.isNullOrBlank()) {
+                        val migrated = parseCollectionsArray(legacy)
+                        if (migrated.isNotEmpty()) {
+                            saveCollections(context, migrated)
+                            prefs(context).edit().remove(KEY_COLLECTIONS).apply()
+                            return migrated
+                        }
+                    }
+                    null
+                }
+            }
+            val parsed = if (raw.isNullOrBlank()) emptyList() else parseCollectionsArray(raw)
+            cachedCollections = parsed
+            return parsed
+        }
+    }
+
+    private fun serializeCollectionsCompact(collections: List<NuvioCollection>): JSONArray {
         val arr = JSONArray()
         collections.forEach { col ->
             val fArr = JSONArray()
             col.folders.forEach { f ->
                 val sArr = JSONArray()
                 f.sources.forEach { src ->
-                    sArr.put(
-                        JSONObject()
-                            .put("addonId", src.addonId)
-                            .put("type", src.type)
-                            .put("catalogId", src.catalogId)
-                            .put("genre", src.genre ?: "")
-                    )
+                    val sObj = JSONObject().put("provider", src.provider)
+                    if (src.title.isNotBlank()) sObj.put("title", src.title)
+                    if (src.addonId.isNotBlank()) sObj.put("addonId", src.addonId)
+                    if (src.type.isNotBlank() && src.provider == "addon") sObj.put("type", src.type)
+                    if (src.catalogId.isNotBlank()) sObj.put("catalogId", src.catalogId)
+                    if (!src.genre.isNullOrBlank()) sObj.put("genre", src.genre)
+                    if (src.mediaType.isNotBlank()) sObj.put("mediaType", src.mediaType)
+                    if (src.tmdbSourceType.isNotBlank()) sObj.put("tmdbSourceType", src.tmdbSourceType)
+                    if (src.tmdbId > 0L) sObj.put("tmdbId", src.tmdbId)
+                    if (src.sortBy.isNotBlank()) sObj.put("sortBy", src.sortBy)
+                    if (src.sortHow.isNotBlank()) sObj.put("sortHow", src.sortHow)
+                    if (src.traktListId > 0L) sObj.put("traktListId", src.traktListId)
+                    if (src.filters.isNotEmpty()) {
+                        val fltObj = JSONObject()
+                        src.filters.forEach { (k, v) -> if (v.isNotBlank()) fltObj.put(k, v) }
+                        if (fltObj.length() > 0) sObj.put("filters", fltObj)
+                    }
+                    sArr.put(sObj)
                 }
-                fArr.put(
-                    JSONObject()
-                        .put("id", f.id)
-                        .put("title", f.title)
-                        .put("subtitle", f.subtitle)
-                        .put("cover", f.coverImageUrl ?: "")
-                        .put("sources", sArr)
-                )
+                val fObj = JSONObject()
+                    .put("id", f.id)
+                    .put("title", f.title)
+                    .put("sources", sArr)
+                if (f.subtitle.isNotBlank()) fObj.put("subtitle", f.subtitle)
+                if (!f.coverImageUrl.isNullOrBlank()) fObj.put("cover", f.coverImageUrl)
+                if (f.hideTitle) fObj.put("hideTitle", true)
+                fArr.put(fObj)
             }
             arr.put(
                 JSONObject()
@@ -544,24 +666,57 @@ object TankStorage {
                     .put("folders", fArr)
             )
         }
-        prefs(context).edit().putString(KEY_COLLECTIONS, arr.toString()).apply()
+        return arr
+    }
+
+    fun saveCollections(context: Context, collections: List<NuvioCollection>) {
+        val snapshot = collections.toList()
+        val jsonStr = serializeCollectionsCompact(snapshot).toString()
+        synchronized(storageLock) {
+            cachedCollections = snapshot
+            runCatching {
+                val target = collectionsFile(context)
+                val tmp = File(target.parentFile, "$COLLECTIONS_FILE.tmp")
+                tmp.writeText(jsonStr, Charsets.UTF_8)
+                if (!tmp.renameTo(target)) {
+                    target.writeText(jsonStr, Charsets.UTF_8)
+                    tmp.delete()
+                }
+            }
+            // Remove legacy bulky SharedPreferences entry if present
+            if (prefs(context).contains(KEY_COLLECTIONS)) {
+                prefs(context).edit().remove(KEY_COLLECTIONS).apply()
+            }
+        }
     }
 
     fun toggleCollectionEnabled(context: Context, collectionId: String): Boolean {
-        val current = getCollections(context)
-        var newState = true
-        val updated = current.map { col ->
-            if (col.id == collectionId) {
-                newState = !col.enabled
-                col.copy(enabled = newState)
-            } else col
+        synchronized(storageLock) {
+            val current = getCollections(context)
+            var newState = true
+            val updated = current.map { col ->
+                if (col.id == collectionId) {
+                    newState = !col.enabled
+                    col.copy(enabled = newState)
+                } else col
+            }
+            saveCollections(context, updated)
+            return newState
         }
-        saveCollections(context, updated)
-        return newState
+    }
+
+    private fun optCleanString(obj: JSONObject, vararg keys: String): String {
+        for (k in keys) {
+            if (!obj.has(k) || obj.isNull(k)) continue
+            val v = obj.optString(k, "").trim()
+            if (v.isNotBlank() && !v.equals("null", ignoreCase = true)) return v
+        }
+        return ""
     }
 
     /**
-     * Parses both Nuvio Tank's stored format and Nuvio Desktop / Kaptain.stream collection exports.
+     * Parses Nuvio Tank compact format, Supabase rows, and full Kaptain / Desktop Nuvio backups
+     * (`parts.collections`, supporting addon, TMDB DISCOVER/LIST/COMPANY/COLLECTION, and Trakt sources).
      */
     fun parseCollectionsArray(rawJson: String): List<NuvioCollection> {
         val trimmed = rawJson.trim()
@@ -571,7 +726,8 @@ object TankStorage {
                 trimmed.startsWith("[") -> JSONArray(trimmed)
                 trimmed.startsWith("{") -> {
                     val obj = JSONObject(trimmed)
-                    obj.optJSONArray("collections")
+                    obj.optJSONObject("parts")?.optJSONArray("collections")
+                        ?: obj.optJSONArray("collections")
                         ?: obj.optJSONArray("data")
                         ?: obj.optJSONArray("items")
                         ?: JSONArray().put(obj)
@@ -589,9 +745,9 @@ object TankStorage {
                 ?: runCatching { JSONObject(rawItem.optString("collection_json")) }.getOrNull()
                 ?: rawItem
 
-            val title = o.optString("title", o.optString("name", "")).trim()
+            val title = optCleanString(o, "title", "name")
             if (title.isBlank()) continue
-            val id = o.optString("id", rawItem.optString("id", "col_$i")).ifBlank { "col_$i" }
+            val id = optCleanString(o, "id").ifBlank { optCleanString(rawItem, "id").ifBlank { "col_$i" } }
             val pinned = o.optBoolean("pinned", o.optBoolean("pinToTop", false))
             val enabled = o.optBoolean("enabled", o.optBoolean("visible", true))
 
@@ -600,42 +756,99 @@ object TankStorage {
             if (fArr != null) {
                 for (j in 0 until fArr.length()) {
                     val f = fArr.optJSONObject(j) ?: continue
-                    val fTitle = f.optString("title", f.optString("name", "")).trim()
+                    val fTitle = optCleanString(f, "title", "name")
                     if (fTitle.isBlank()) continue
-                    val fId = f.optString("id", "${id}_f_$j")
-                    val fSub = f.optString("subtitle", f.optString("description", "")).trim()
-                    val cover = f.optString("cover", f.optString("coverImageUrl", f.optString("image", f.optString("thumbnail", ""))))
+                    val fId = optCleanString(f, "id").ifBlank { "${id}_f_$j" }
+                    val fSub = optCleanString(f, "subtitle", "description")
+                    val cover = optCleanString(f, "cover", "coverImageUrl", "image", "thumbnail")
                         .takeIf { it.startsWith("http", ignoreCase = true) }
+                    val hideTitle = f.optBoolean("hideTitle", false)
 
                     val sources = mutableListOf<NuvioCollectionSource>()
-                    val sArr = f.optJSONArray("sources") ?: f.optJSONArray("catalogSources") ?: f.optJSONArray("catalogs")
+                    val sArr = f.optJSONArray("sources")?.takeIf { it.length() > 0 }
+                        ?: f.optJSONArray("catalogSources")?.takeIf { it.length() > 0 }
+                        ?: f.optJSONArray("catalogs")?.takeIf { it.length() > 0 }
+
                     if (sArr != null) {
                         for (s in 0 until sArr.length()) {
                             val src = sArr.optJSONObject(s) ?: continue
-                            val addonId = src.optString("addonId", src.optString("addon_id", src.optString("addon", ""))).trim()
-                            val cType = src.optString("type", src.optString("catalogType", "movie")).trim()
-                            val catId = src.optString("catalogId", src.optString("catalog_id", src.optString("id", ""))).trim()
-                            val genre = src.optString("genre", "").trim().takeIf { it.isNotBlank() }
-                            if (catId.isNotBlank()) {
-                                sources.add(NuvioCollectionSource(addonId, cType, catId, genre))
+                            val srcTitle = optCleanString(src, "title", "catalogName")
+                            val addonId = optCleanString(src, "addonId", "addon_id", "addon")
+                            val cType = optCleanString(src, "type", "catalogType").ifBlank { "movie" }
+                            val catId = optCleanString(src, "catalogId", "catalog_id", "id")
+                            val genre = optCleanString(src, "genre").takeIf { it.isNotBlank() }
+                            val mediaType = optCleanString(src, "mediaType", "media_type").uppercase()
+                            val tmdbSourceType = optCleanString(src, "tmdbSourceType", "tmdb_source_type").uppercase()
+                            val tmdbId = if (!src.isNull("tmdbId")) src.optLong("tmdbId", 0L) else 0L
+                            val sortBy = optCleanString(src, "sortBy", "sort_by")
+                            val sortHow = optCleanString(src, "sortHow", "sort_how")
+                            val traktListId = if (!src.isNull("traktListId")) src.optLong("traktListId", 0L) else 0L
+
+                            val filters = LinkedHashMap<String, String>()
+                            val fltObj = src.optJSONObject("filters")
+                            if (fltObj != null) {
+                                val keys = fltObj.keys()
+                                while (keys.hasNext()) {
+                                    val fk = keys.next()
+                                    if (fltObj.isNull(fk)) continue
+                                    val fv = fltObj.opt(fk)?.toString()?.trim().orEmpty()
+                                    if (fv.isNotBlank() && !fv.equals("null", ignoreCase = true)) {
+                                        filters[fk] = fv
+                                    }
+                                }
+                            }
+
+                            val provider = optCleanString(src, "provider").lowercase().ifBlank {
+                                when {
+                                    traktListId > 0L -> "trakt"
+                                    tmdbSourceType.isNotBlank() || tmdbId > 0L || filters.isNotEmpty() -> "tmdb"
+                                    else -> "addon"
+                                }
+                            }
+
+                            val valid = when (provider) {
+                                "addon" -> catId.isNotBlank()
+                                "tmdb" -> tmdbSourceType.isNotBlank() || tmdbId > 0L || filters.isNotEmpty()
+                                "trakt" -> traktListId > 0L
+                                else -> catId.isNotBlank()
+                            }
+                            if (valid) {
+                                sources.add(
+                                    NuvioCollectionSource(
+                                        provider = provider,
+                                        title = srcTitle,
+                                        addonId = addonId,
+                                        type = cType,
+                                        catalogId = catId,
+                                        genre = genre,
+                                        mediaType = mediaType,
+                                        tmdbSourceType = tmdbSourceType,
+                                        tmdbId = tmdbId,
+                                        sortBy = sortBy,
+                                        sortHow = sortHow,
+                                        traktListId = traktListId,
+                                        filters = filters
+                                    )
+                                )
                             }
                         }
                     } else {
                         // Single-catalog folder shorthand
-                        val catId = f.optString("catalogId", f.optString("catalog_id", "")).trim()
+                        val catId = optCleanString(f, "catalogId", "catalog_id")
                         if (catId.isNotBlank()) {
                             sources.add(
                                 NuvioCollectionSource(
-                                    addonId = f.optString("addonId", f.optString("addon_id", "")).trim(),
-                                    type = f.optString("type", "movie").trim(),
+                                    provider = "addon",
+                                    addonId = optCleanString(f, "addonId", "addon_id"),
+                                    type = optCleanString(f, "type").ifBlank { "movie" },
                                     catalogId = catId,
-                                    genre = f.optString("genre", "").trim().takeIf { it.isNotBlank() }
+                                    genre = optCleanString(f, "genre").takeIf { it.isNotBlank() }
                                 )
                             )
                         }
                     }
 
-                    folders.add(NuvioCollectionFolder(fId, fTitle, fSub, cover, sources))
+                    folders.add(NuvioCollectionFolder(fId, fTitle, fSub, cover, hideTitle, sources))
                 }
             }
 
@@ -659,7 +872,11 @@ object TankStorage {
         }
         saveCollections(context, merged)
         val totalFolders = merged.sumOf { it.folders.size }
-        return true to "Imported ${merged.size} collections ($totalFolders folders)"
+        val tmdbCount = merged.sumOf { c -> c.folders.sumOf { f -> f.sources.count { it.provider == "tmdb" } } }
+        val hint = if (tmdbCount > 0 && getTmdbApiKey(context).isBlank()) {
+            " • Add a free TMDB API key below to load TMDB folders"
+        } else ""
+        return true to "Imported ${merged.size} collections ($totalFolders folders)$hint"
     }
 
     // --- Live TV M3U, EPG, Xtream, Custom Fonts & Last Working Streams ---
@@ -679,7 +896,7 @@ object TankStorage {
     }
 
     fun getFontsDir(context: Context): File =
-        File(context.filesDir, "fonts").apply { if (!exists()) mkdirs() }
+        File(context.applicationContext.filesDir, "fonts").apply { if (!exists()) mkdirs() }
 
     fun listCustomFonts(context: Context): List<String> {
         val files = getFontsDir(context).listFiles() ?: return emptyList()
@@ -705,23 +922,25 @@ object TankStorage {
 
     fun saveLastWorkingStream(context: Context, contentId: String, fingerprint: String) {
         if (contentId.isBlank() || fingerprint.isBlank()) return
-        val now = System.currentTimeMillis()
-        val cutoff = now - (7L * 86_400_000L)
-        val raw = prefs(context).getString(KEY_LAST_STREAMS, "{}") ?: "{}"
-        val obj = runCatching { JSONObject(raw) }.getOrDefault(JSONObject())
-        obj.put(contentId, JSONObject().put("fp", fingerprint).put("ts", now))
+        synchronized(storageLock) {
+            val now = System.currentTimeMillis()
+            val cutoff = now - (7L * 86_400_000L)
+            val raw = prefs(context).getString(KEY_LAST_STREAMS, "{}") ?: "{}"
+            val obj = runCatching { JSONObject(raw) }.getOrDefault(JSONObject())
+            obj.put(contentId, JSONObject().put("fp", fingerprint).put("ts", now))
 
-        val kept = mutableListOf<Pair<String, JSONObject>>()
-        obj.keys().forEach { k ->
-            val entry = obj.optJSONObject(k)
-            val ts = entry?.optLong("ts", 0L) ?: 0L
-            if (entry != null && ts >= cutoff) kept.add(k to entry)
+            val kept = mutableListOf<Pair<String, JSONObject>>()
+            obj.keys().forEach { k ->
+                val entry = obj.optJSONObject(k)
+                val ts = entry?.optLong("ts", 0L) ?: 0L
+                if (entry != null && ts >= cutoff) kept.add(k to entry)
+            }
+            val clean = JSONObject()
+            kept.sortedByDescending { it.second.optLong("ts", 0L) }.take(60).forEach { (k, v) ->
+                clean.put(k, v)
+            }
+            prefs(context).edit().putString(KEY_LAST_STREAMS, clean.toString()).apply()
         }
-        val clean = JSONObject()
-        kept.sortedByDescending { it.second.optLong("ts", 0L) }.take(60).forEach { (k, v) ->
-            clean.put(k, v)
-        }
-        prefs(context).edit().putString(KEY_LAST_STREAMS, clean.toString()).apply()
     }
 
     fun getLastWorkingStream(context: Context, contentId: String): String? {
@@ -790,30 +1009,41 @@ object TankStorage {
     }
 
     fun getFavoriteChannels(context: Context): Set<String> {
-        val raw = prefs(context).getString(KEY_LIVE_FAVS, null) ?: return emptySet()
-        val set = LinkedHashSet<String>()
-        runCatching {
-            val arr = JSONArray(raw)
-            for (i in 0 until arr.length()) {
-                arr.optString(i).takeIf { it.isNotBlank() }?.let { set.add(it) }
+        cachedLiveFavorites?.let { return it }
+        synchronized(storageLock) {
+            cachedLiveFavorites?.let { return it }
+            val raw = prefs(context).getString(KEY_LIVE_FAVS, null)
+            val set = LinkedHashSet<String>()
+            if (!raw.isNullOrBlank()) {
+                runCatching {
+                    val arr = JSONArray(raw)
+                    for (i in 0 until arr.length()) {
+                        arr.optString(i).takeIf { it.isNotBlank() }?.let { set.add(it) }
+                    }
+                }
             }
+            val result = set.toSet()
+            cachedLiveFavorites = result
+            return result
         }
-        return set
     }
 
     fun toggleFavoriteChannel(context: Context, channelKey: String): Boolean {
-        val set = getFavoriteChannels(context).toMutableSet()
-        val added = if (channelKey in set) {
-            set.remove(channelKey)
-            false
-        } else {
-            set.add(channelKey)
-            true
+        synchronized(storageLock) {
+            val set = getFavoriteChannels(context).toMutableSet()
+            val added = if (channelKey in set) {
+                set.remove(channelKey)
+                false
+            } else {
+                set.add(channelKey)
+                true
+            }
+            val arr = JSONArray()
+            set.forEach { arr.put(it) }
+            cachedLiveFavorites = set.toSet()
+            prefs(context).edit().putString(KEY_LIVE_FAVS, arr.toString()).apply()
+            return added
         }
-        val arr = JSONArray()
-        set.forEach { arr.put(it) }
-        prefs(context).edit().putString(KEY_LIVE_FAVS, arr.toString()).apply()
-        return added
     }
 
     fun getRecentChannels(context: Context): List<String> {
@@ -998,33 +1228,41 @@ object TankStorage {
         prefs(context).edit().putString(KEY_ACCOUNT, obj.toString()).apply()
     }
 
-    // --- Continue Watching / History (Cap raised from 40 -> 120) ---
+    // --- Continue Watching / History (Cap 120, synchronized + cached) ---
 
     fun getContinueWatching(context: Context): List<WatchProgress> {
-        val raw = prefs(context).getString(KEY_HISTORY, null) ?: return emptyList()
-        val list = mutableListOf<WatchProgress>()
-        runCatching {
-            val arr = JSONArray(raw)
-            for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
-                list.add(
-                    WatchProgress(
-                        contentId = o.getString("contentId"),
-                        type = o.getString("type"),
-                        name = o.optString("name", ""),
-                        poster = o.optString("poster").takeIf { it.isNotBlank() },
-                        videoId = o.getString("videoId"),
-                        season = o.optInt("season", 0),
-                        episode = o.optInt("episode", 0),
-                        episodeTitle = o.optString("episodeTitle", ""),
-                        positionMs = o.optLong("positionMs", 0L),
-                        durationMs = o.optLong("durationMs", 0L),
-                        updatedAt = o.optLong("updatedAt", 0L)
-                    )
-                )
+        cachedContinueWatching?.let { return it }
+        synchronized(storageLock) {
+            cachedContinueWatching?.let { return it }
+            val raw = prefs(context).getString(KEY_HISTORY, null)
+            val list = mutableListOf<WatchProgress>()
+            if (!raw.isNullOrBlank()) {
+                runCatching {
+                    val arr = JSONArray(raw)
+                    for (i in 0 until arr.length()) {
+                        val o = arr.getJSONObject(i)
+                        list.add(
+                            WatchProgress(
+                                contentId = o.getString("contentId"),
+                                type = o.getString("type"),
+                                name = o.optString("name", ""),
+                                poster = o.optString("poster").takeIf { it.isNotBlank() },
+                                videoId = o.getString("videoId"),
+                                season = o.optInt("season", 0),
+                                episode = o.optInt("episode", 0),
+                                episodeTitle = o.optString("episodeTitle", ""),
+                                positionMs = o.optLong("positionMs", 0L),
+                                durationMs = o.optLong("durationMs", 0L),
+                                updatedAt = o.optLong("updatedAt", 0L)
+                            )
+                        )
+                    }
+                }
             }
+            val sorted = list.sortedByDescending { it.updatedAt }
+            cachedContinueWatching = sorted
+            return sorted
         }
-        return list.sortedByDescending { it.updatedAt }
     }
 
     fun getProgressForContent(context: Context, contentId: String): WatchProgress? =
@@ -1052,9 +1290,10 @@ object TankStorage {
         return map
     }
 
-    private fun persistContinueWatchingList(context: Context, items: List<WatchProgress>) {
+    private fun persistContinueWatchingListLocked(context: Context, items: List<WatchProgress>) {
+        val trimmed = items.sortedByDescending { it.updatedAt }.take(120)
         val arr = JSONArray()
-        items.sortedByDescending { it.updatedAt }.take(120).forEach { w ->
+        trimmed.forEach { w ->
             arr.put(
                 JSONObject()
                     .put("contentId", w.contentId)
@@ -1070,6 +1309,7 @@ object TankStorage {
                     .put("updatedAt", w.updatedAt)
             )
         }
+        cachedContinueWatching = trimmed
         prefs(context).edit().putString(KEY_HISTORY, arr.toString()).apply()
     }
 
@@ -1079,56 +1319,83 @@ object TankStorage {
         preserveTimestamp: Boolean = false
     ) {
         if (progress.contentId.isBlank() || progress.durationMs <= 0L) return
+        synchronized(storageLock) {
+            val ts = if (preserveTimestamp && progress.updatedAt > 0L) progress.updatedAt else System.currentTimeMillis()
+            val existingList = getContinueWatching(context)
+            val prev = existingList.firstOrNull { it.contentId == progress.contentId }
+            val mergedName = progress.name.ifBlank { prev?.name.orEmpty() }
+            val mergedPoster = progress.poster ?: prev?.poster
+            val finalProgress = progress.copy(name = mergedName, poster = mergedPoster, updatedAt = ts)
 
-        val ts = if (preserveTimestamp && progress.updatedAt > 0L) progress.updatedAt else System.currentTimeMillis()
-        val prev = getProgressForContent(context, progress.contentId)
-        val mergedName = progress.name.ifBlank { prev?.name.orEmpty() }
-        val mergedPoster = progress.poster ?: prev?.poster
-        val finalProgress = progress.copy(name = mergedName, poster = mergedPoster, updatedAt = ts)
+            if (!preserveTimestamp || prev == null || ts >= prev.updatedAt) {
+                val updated = existingList.filterNot { it.contentId == progress.contentId }.toMutableList()
+                updated.add(0, finalProgress)
+                persistContinueWatchingListLocked(context, updated)
+            } else if (prev.name.isBlank() && mergedName.isNotBlank()) {
+                val updated = existingList.map { w ->
+                    if (w.contentId == progress.contentId) {
+                        w.copy(name = mergedName, poster = mergedPoster ?: w.poster)
+                    } else w
+                }
+                persistContinueWatchingListLocked(context, updated)
+            }
 
-        val existingList = getContinueWatching(context)
-        if (!preserveTimestamp || prev == null || ts >= prev.updatedAt) {
-            val updated = existingList.filterNot { it.contentId == progress.contentId }.toMutableList()
-            updated.add(0, finalProgress)
-            persistContinueWatchingList(context, updated)
-        } else if (prev.name.isBlank() && mergedName.isNotBlank()) {
-            updateWatchProgressMeta(context, progress.contentId, mergedName, mergedPoster)
-        }
-
-        if (progress.type == "series") {
-            val key = "ep_progress_${progress.contentId}"
-            val obj = runCatching { JSONObject(prefs(context).getString(key, "{}") ?: "{}") }
-                .getOrDefault(JSONObject())
-            obj.put(
-                progress.videoId,
-                JSONObject()
-                    .put("pos", progress.positionMs)
-                    .put("dur", progress.durationMs)
-                    .put("ts", ts)
-            )
-            prefs(context).edit().putString(key, obj.toString()).apply()
+            if (MediaClassifier.isSeriesLike(progress.type) || (progress.season > 0 && progress.episode > 0)) {
+                val key = "ep_progress_${progress.contentId}"
+                val obj = runCatching { JSONObject(prefs(context).getString(key, "{}") ?: "{}") }
+                    .getOrDefault(JSONObject())
+                obj.put(
+                    progress.videoId,
+                    JSONObject()
+                        .put("pos", progress.positionMs)
+                        .put("dur", progress.durationMs)
+                        .put("ts", ts)
+                )
+                prefs(context).edit().putString(key, obj.toString()).apply()
+            }
         }
     }
 
     fun updateWatchProgressMeta(context: Context, contentId: String, name: String, poster: String?) {
-        val current = getContinueWatching(context)
-        var changed = false
-        val updated = current.map { w ->
-            if (w.contentId == contentId) {
-                changed = true
-                w.copy(
-                    name = name.ifBlank { w.name },
-                    poster = poster ?: w.poster
-                )
-            } else w
+        updateWatchProgressMetaBatch(context, mapOf(contentId to (name to poster)))
+    }
+
+    /**
+     * Atomically updates multiple Continue Watching titles/posters in a single locked write,
+     * eliminating concurrent read-modify-write clobbering during cloud hydration.
+     */
+    fun updateWatchProgressMetaBatch(
+        context: Context,
+        updates: Map<String, Pair<String, String?>>
+    ): Boolean {
+        if (updates.isEmpty()) return false
+        synchronized(storageLock) {
+            val current = getContinueWatching(context)
+            var changed = false
+            val updated = current.map { w ->
+                val patch = updates[w.contentId]
+                if (patch != null) {
+                    val nextName = patch.first.ifBlank { w.name }
+                    val nextPoster = patch.second ?: w.poster
+                    if (nextName != w.name || nextPoster != w.poster) {
+                        changed = true
+                        w.copy(name = nextName, poster = nextPoster)
+                    } else w
+                } else w
+            }
+            if (changed) persistContinueWatchingListLocked(context, updated)
+            return changed
         }
-        if (changed) persistContinueWatchingList(context, updated)
     }
 
     fun removeContinueWatching(context: Context, contentId: String) {
-        val existing = getProgressForContent(context, contentId)
-        val remaining = getContinueWatching(context).filterNot { it.contentId == contentId }
-        persistContinueWatchingList(context, remaining)
+        val existing: WatchProgress?
+        synchronized(storageLock) {
+            val current = getContinueWatching(context)
+            existing = current.firstOrNull { it.contentId == contentId }
+            val remaining = current.filterNot { it.contentId == contentId }
+            persistContinueWatchingListLocked(context, remaining)
+        }
         if (existing != null) {
             NuvioCloudSync.deleteWatchProgressAsync(context, existing.progressKey)
         }
@@ -1161,32 +1428,42 @@ object TankStorage {
         NuvioCloudSync.pushWatchProgressAsync(context, completed)
     }
 
-    // --- Library / Watchlist (Cap raised from 250 -> 2000) ---
+    // --- Library / Watchlist (Cap 2000, cached + O(1) lookup set) ---
 
     fun getLibrary(context: Context): List<LibraryEntry> {
-        val raw = prefs(context).getString(KEY_LIBRARY, null) ?: return emptyList()
-        val list = mutableListOf<LibraryEntry>()
-        runCatching {
-            val arr = JSONArray(raw)
-            for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
-                list.add(
-                    LibraryEntry(
-                        id = o.getString("id"),
-                        type = o.getString("type"),
-                        name = o.getString("name"),
-                        poster = o.optString("poster").takeIf { it.isNotBlank() },
-                        releaseInfo = o.optString("year", "")
-                    )
-                )
+        cachedLibrary?.let { return it }
+        synchronized(storageLock) {
+            cachedLibrary?.let { return it }
+            val raw = prefs(context).getString(KEY_LIBRARY, null)
+            val list = mutableListOf<LibraryEntry>()
+            if (!raw.isNullOrBlank()) {
+                runCatching {
+                    val arr = JSONArray(raw)
+                    for (i in 0 until arr.length()) {
+                        val o = arr.getJSONObject(i)
+                        list.add(
+                            LibraryEntry(
+                                id = o.getString("id"),
+                                type = o.getString("type"),
+                                name = o.getString("name"),
+                                poster = o.optString("poster").takeIf { it.isNotBlank() },
+                                releaseInfo = o.optString("year", "")
+                            )
+                        )
+                    }
+                }
             }
+            val result = list.toList()
+            cachedLibrary = result
+            cachedLibraryIds = result.mapTo(HashSet(result.size)) { it.id }
+            return result
         }
-        return list
     }
 
     fun saveLibrary(context: Context, entries: List<LibraryEntry>) {
+        val trimmed = entries.distinctBy { it.id }.take(2000)
         val arr = JSONArray()
-        entries.distinctBy { it.id }.take(2000).forEach { item ->
+        trimmed.forEach { item ->
             arr.put(
                 JSONObject()
                     .put("id", item.id)
@@ -1196,23 +1473,33 @@ object TankStorage {
                     .put("year", item.releaseInfo)
             )
         }
-        prefs(context).edit().putString(KEY_LIBRARY, arr.toString()).apply()
+        synchronized(storageLock) {
+            cachedLibrary = trimmed
+            cachedLibraryIds = trimmed.mapTo(HashSet(trimmed.size)) { it.id }
+            prefs(context).edit().putString(KEY_LIBRARY, arr.toString()).apply()
+        }
     }
 
-    fun isInLibrary(context: Context, id: String): Boolean =
-        getLibrary(context).any { it.id == id }
+    fun isInLibrary(context: Context, id: String): Boolean {
+        cachedLibraryIds?.let { return id in it }
+        getLibrary(context)
+        return cachedLibraryIds?.contains(id) == true
+    }
 
     fun toggleLibrary(context: Context, entry: LibraryEntry): Boolean {
-        val current = getLibrary(context).toMutableList()
-        val removed = current.removeAll { it.id == entry.id }
-        if (!removed) current.add(0, entry)
-        saveLibrary(context, current)
-        val added = !removed
+        val added: Boolean
+        synchronized(storageLock) {
+            val current = getLibrary(context).toMutableList()
+            val removed = current.removeAll { it.id == entry.id }
+            if (!removed) current.add(0, entry)
+            saveLibrary(context, current)
+            added = !removed
+        }
         NuvioCloudSync.pushLibraryItemAsync(context, entry, added)
         return added
     }
 
-    // --- Settings ---
+    // --- Settings (Cached) ---
 
     private fun decodeStringSet(rawJson: String?): Set<String> {
         if (rawJson.isNullOrBlank()) return emptySet()
@@ -1233,88 +1520,97 @@ object TankStorage {
     }
 
     fun getSettings(context: Context): TankSettings {
-        val p = prefs(context)
-        return TankSettings(
-            useExternalPlayer = p.getBoolean("set_ext_player", false),
-            hardwareAwareSort = p.getBoolean("set_hw_sort", true),
-            autoFailover = p.getBoolean("set_failover", true),
-            subtitleSizeSp = p.getFloat("set_sub_size", 20f),
-            subtitleYellow = p.getBoolean("set_sub_yellow", false),
-            subtitleEdgeStyle = p.getInt("set_sub_edge", 0),
-            subtitleBold = p.getBoolean("set_sub_bold", true),
-            subtitleBottomMarginLevel = p.getInt("set_sub_margin", 1).coerceIn(0, 2),
-            nightMode = p.getBoolean("set_night_mode", false),
-            aspectMode = p.getInt("set_aspect_mode", 0),
-            appVolumePercent = p.getInt("set_app_vol", 100).coerceIn(0, 200),
-            preferredAudioLang = p.getString("set_audio_lang", "en") ?: "en",
-            preferredAnimeAudioLang = p.getString("set_anime_audio_lang", "ja") ?: "ja",
-            skipAudioDescription = p.getBoolean("set_skip_ad", true),
-            preferredSubLang = p.getString("set_sub_lang", "en") ?: "en",
-            preferFfmpegAudio = p.getBoolean("set_prefer_ffmpeg", true),
-            enableSkipIntro = p.getBoolean("set_skip_intro", true),
-            autoSkipIntro = p.getBoolean("set_auto_skip_intro", false),
-            enableSponsorBlock = p.getBoolean("set_sponsorblock", true),
-            enableDeArrow = p.getBoolean("set_dearrow", true),
-            cloudPushEnabled = p.getBoolean("set_cloud_push_v7", true),
-            dohProvider = p.getString("set_doh_provider", "system") ?: "system",
-            customSubtitleFont = p.getString("set_custom_font", "") ?: "",
-            accentColor = p.getString("set_accent_color", "cyan") ?: "cyan",
-            showHeroOnHome = p.getBoolean("set_home_hero", true),
-            showContinueWatchingOnHome = p.getBoolean("set_home_cw", true),
-            showCollectionsOnHome = p.getBoolean("set_home_collections", true),
-            showCinemetaOnHome = p.getBoolean("set_home_cinemeta", true),
-            showPopularMoviesOnHome = p.getBoolean("set_home_movies", true),
-            showPopularSeriesOnHome = p.getBoolean("set_home_series", true),
-            showAddonCatalogsOnHome = p.getBoolean("set_home_addon_cats", true),
-            hideUnreleasedOnHome = p.getBoolean("set_home_hide_unreleased", false),
-            hiddenHomeCatalogKeys = decodeStringSet(p.getString("set_hidden_home_cats", null)),
-            showLiveTvTab = p.getBoolean("set_show_livetv", true),
-            hide4kLiveChannels = p.getBoolean("set_hide_4k_live", false),
-            showStreamInfoOnStart = p.getBoolean("set_stream_info_banner", true)
-        )
+        cachedSettings?.let { return it }
+        synchronized(storageLock) {
+            cachedSettings?.let { return it }
+            val p = prefs(context)
+            val loaded = TankSettings(
+                useExternalPlayer = p.getBoolean("set_ext_player", false),
+                hardwareAwareSort = p.getBoolean("set_hw_sort", true),
+                autoFailover = p.getBoolean("set_failover", true),
+                subtitleSizeSp = p.getFloat("set_sub_size", 20f),
+                subtitleYellow = p.getBoolean("set_sub_yellow", false),
+                subtitleEdgeStyle = p.getInt("set_sub_edge", 0),
+                subtitleBold = p.getBoolean("set_sub_bold", true),
+                subtitleBottomMarginLevel = p.getInt("set_sub_margin", 1).coerceIn(0, 2),
+                nightMode = p.getBoolean("set_night_mode", false),
+                aspectMode = p.getInt("set_aspect_mode", 0),
+                appVolumePercent = p.getInt("set_app_vol", 100).coerceIn(0, 200),
+                preferredAudioLang = p.getString("set_audio_lang", "en") ?: "en",
+                preferredAnimeAudioLang = p.getString("set_anime_audio_lang", "ja") ?: "ja",
+                skipAudioDescription = p.getBoolean("set_skip_ad", true),
+                preferredSubLang = p.getString("set_sub_lang", "en") ?: "en",
+                preferFfmpegAudio = p.getBoolean("set_prefer_ffmpeg", true),
+                enableSkipIntro = p.getBoolean("set_skip_intro", true),
+                autoSkipIntro = p.getBoolean("set_auto_skip_intro", false),
+                enableSponsorBlock = p.getBoolean("set_sponsorblock", true),
+                enableDeArrow = p.getBoolean("set_dearrow", true),
+                cloudPushEnabled = p.getBoolean("set_cloud_push_v7", true),
+                dohProvider = p.getString("set_doh_provider", "system") ?: "system",
+                customSubtitleFont = p.getString("set_custom_font", "") ?: "",
+                accentColor = p.getString("set_accent_color", "cyan") ?: "cyan",
+                showHeroOnHome = p.getBoolean("set_home_hero", true),
+                showContinueWatchingOnHome = p.getBoolean("set_home_cw", true),
+                showCollectionsOnHome = p.getBoolean("set_home_collections", true),
+                showCinemetaOnHome = p.getBoolean("set_home_cinemeta", true),
+                showPopularMoviesOnHome = p.getBoolean("set_home_movies", true),
+                showPopularSeriesOnHome = p.getBoolean("set_home_series", true),
+                showAddonCatalogsOnHome = p.getBoolean("set_home_addon_cats", true),
+                hideUnreleasedOnHome = p.getBoolean("set_home_hide_unreleased", false),
+                hiddenHomeCatalogKeys = decodeStringSet(p.getString("set_hidden_home_cats", null)),
+                showLiveTvTab = p.getBoolean("set_show_livetv", true),
+                hide4kLiveChannels = p.getBoolean("set_hide_4k_live", false),
+                showStreamInfoOnStart = p.getBoolean("set_stream_info_banner", true)
+            )
+            cachedSettings = loaded
+            return loaded
+        }
     }
 
     fun updateSettings(context: Context, transform: (TankSettings) -> TankSettings): TankSettings {
-        val next = transform(getSettings(context))
-        prefs(context).edit()
-            .putBoolean("set_ext_player", next.useExternalPlayer)
-            .putBoolean("set_hw_sort", next.hardwareAwareSort)
-            .putBoolean("set_failover", next.autoFailover)
-            .putFloat("set_sub_size", next.subtitleSizeSp)
-            .putBoolean("set_sub_yellow", next.subtitleYellow)
-            .putInt("set_sub_edge", next.subtitleEdgeStyle)
-            .putBoolean("set_sub_bold", next.subtitleBold)
-            .putInt("set_sub_margin", next.subtitleBottomMarginLevel.coerceIn(0, 2))
-            .putBoolean("set_night_mode", next.nightMode)
-            .putInt("set_aspect_mode", next.aspectMode)
-            .putInt("set_app_vol", next.appVolumePercent.coerceIn(0, 200))
-            .putString("set_audio_lang", next.preferredAudioLang)
-            .putString("set_anime_audio_lang", next.preferredAnimeAudioLang)
-            .putBoolean("set_skip_ad", next.skipAudioDescription)
-            .putString("set_sub_lang", next.preferredSubLang)
-            .putBoolean("set_prefer_ffmpeg", next.preferFfmpegAudio)
-            .putBoolean("set_skip_intro", next.enableSkipIntro)
-            .putBoolean("set_auto_skip_intro", next.autoSkipIntro)
-            .putBoolean("set_sponsorblock", next.enableSponsorBlock)
-            .putBoolean("set_dearrow", next.enableDeArrow)
-            .putBoolean("set_cloud_push_v7", next.cloudPushEnabled)
-            .putString("set_doh_provider", next.dohProvider)
-            .putString("set_custom_font", next.customSubtitleFont)
-            .putString("set_accent_color", next.accentColor)
-            .putBoolean("set_home_hero", next.showHeroOnHome)
-            .putBoolean("set_home_cw", next.showContinueWatchingOnHome)
-            .putBoolean("set_home_collections", next.showCollectionsOnHome)
-            .putBoolean("set_home_cinemeta", next.showCinemetaOnHome)
-            .putBoolean("set_home_movies", next.showPopularMoviesOnHome)
-            .putBoolean("set_home_series", next.showPopularSeriesOnHome)
-            .putBoolean("set_home_addon_cats", next.showAddonCatalogsOnHome)
-            .putBoolean("set_home_hide_unreleased", next.hideUnreleasedOnHome)
-            .putString("set_hidden_home_cats", encodeStringSet(next.hiddenHomeCatalogKeys))
-            .putBoolean("set_show_livetv", next.showLiveTvTab)
-            .putBoolean("set_hide_4k_live", next.hide4kLiveChannels)
-            .putBoolean("set_stream_info_banner", next.showStreamInfoOnStart)
-            .apply()
-        return next
+        synchronized(storageLock) {
+            val next = transform(getSettings(context))
+            cachedSettings = next
+            prefs(context).edit()
+                .putBoolean("set_ext_player", next.useExternalPlayer)
+                .putBoolean("set_hw_sort", next.hardwareAwareSort)
+                .putBoolean("set_failover", next.autoFailover)
+                .putFloat("set_sub_size", next.subtitleSizeSp)
+                .putBoolean("set_sub_yellow", next.subtitleYellow)
+                .putInt("set_sub_edge", next.subtitleEdgeStyle)
+                .putBoolean("set_sub_bold", next.subtitleBold)
+                .putInt("set_sub_margin", next.subtitleBottomMarginLevel.coerceIn(0, 2))
+                .putBoolean("set_night_mode", next.nightMode)
+                .putInt("set_aspect_mode", next.aspectMode)
+                .putInt("set_app_vol", next.appVolumePercent.coerceIn(0, 200))
+                .putString("set_audio_lang", next.preferredAudioLang)
+                .putString("set_anime_audio_lang", next.preferredAnimeAudioLang)
+                .putBoolean("set_skip_ad", next.skipAudioDescription)
+                .putString("set_sub_lang", next.preferredSubLang)
+                .putBoolean("set_prefer_ffmpeg", next.preferFfmpegAudio)
+                .putBoolean("set_skip_intro", next.enableSkipIntro)
+                .putBoolean("set_auto_skip_intro", next.autoSkipIntro)
+                .putBoolean("set_sponsorblock", next.enableSponsorBlock)
+                .putBoolean("set_dearrow", next.enableDeArrow)
+                .putBoolean("set_cloud_push_v7", next.cloudPushEnabled)
+                .putString("set_doh_provider", next.dohProvider)
+                .putString("set_custom_font", next.customSubtitleFont)
+                .putString("set_accent_color", next.accentColor)
+                .putBoolean("set_home_hero", next.showHeroOnHome)
+                .putBoolean("set_home_cw", next.showContinueWatchingOnHome)
+                .putBoolean("set_home_collections", next.showCollectionsOnHome)
+                .putBoolean("set_home_cinemeta", next.showCinemetaOnHome)
+                .putBoolean("set_home_movies", next.showPopularMoviesOnHome)
+                .putBoolean("set_home_series", next.showPopularSeriesOnHome)
+                .putBoolean("set_home_addon_cats", next.showAddonCatalogsOnHome)
+                .putBoolean("set_home_hide_unreleased", next.hideUnreleasedOnHome)
+                .putString("set_hidden_home_cats", encodeStringSet(next.hiddenHomeCatalogKeys))
+                .putBoolean("set_show_livetv", next.showLiveTvTab)
+                .putBoolean("set_hide_4k_live", next.hide4kLiveChannels)
+                .putBoolean("set_stream_info_banner", next.showStreamInfoOnStart)
+                .apply()
+            return next
+        }
     }
 
     // --- 1-Click JSON Backup & Restore (Optional AES-GCM PIN Encryption) ---
@@ -1322,12 +1618,15 @@ object TankStorage {
     fun exportBackupJson(context: Context, pin: String = ""): String {
         val p = prefs(context)
         val s = getSettings(context)
+        val collectionsArr = serializeCollectionsCompact(getCollections(context))
         val root = JSONObject()
-            .put("version", 8)
+            .put("version", 9)
             .put("m3uUrl", getM3uUrl(context))
             .put("epgUrl", getEpgUrl(context))
+            .put("tmdbApiKey", getTmdbApiKey(context))
+            .put("traktClientId", getTraktClientId(context))
             .put("addons", JSONArray(p.getString(KEY_ADDONS, "[]") ?: "[]"))
-            .put("collections", JSONArray(p.getString(KEY_COLLECTIONS, "[]") ?: "[]"))
+            .put("collections", collectionsArr)
             .put("library", JSONArray(p.getString(KEY_LIBRARY, "[]") ?: "[]"))
             .put("liveFavorites", JSONArray(p.getString(KEY_LIVE_FAVS, "[]") ?: "[]"))
 
@@ -1399,14 +1698,27 @@ object TankStorage {
                 outer
             }
 
+            // If user accidentally uploads a Kaptain backup to Backup Restore, handle its collections cleanly
+            if (root.optString("format").equals("kaptain-profile-backup", ignoreCase = true)) {
+                return importCollectionsJson(context, trimmed)
+            }
+
             val p = prefs(context).edit()
             if (root.has("m3uUrl")) p.putString(KEY_M3U_URL, root.optString("m3uUrl", ""))
             if (root.has("epgUrl")) p.putString(KEY_EPG_URL, root.optString("epgUrl", ""))
+            if (root.has("tmdbApiKey")) p.putString(KEY_TMDB_API_KEY, root.optString("tmdbApiKey", "").trim())
+            if (root.has("traktClientId")) p.putString(KEY_TRAKT_CLIENT_ID, root.optString("traktClientId", "").trim())
             root.optJSONArray("addons")?.let { if (it.length() > 0) p.putString(KEY_ADDONS, it.toString()) }
-            root.optJSONArray("collections")?.let { if (it.length() > 0) p.putString(KEY_COLLECTIONS, it.toString()) }
             root.optJSONArray("library")?.let { p.putString(KEY_LIBRARY, it.toString()) }
             root.optJSONArray("liveFavorites")?.let { p.putString(KEY_LIVE_FAVS, it.toString()) }
             p.apply()
+
+            root.optJSONArray("collections")?.let { colsArr ->
+                if (colsArr.length() > 0) {
+                    val parsed = parseCollectionsArray(colsArr.toString())
+                    if (parsed.isNotEmpty()) saveCollections(context, parsed)
+                }
+            }
 
             root.optJSONObject("xtream")?.let { x ->
                 setXtreamConfig(
@@ -1414,6 +1726,8 @@ object TankStorage {
                     XtreamConfig(x.optString("server"), x.optString("user"), x.optString("pass"))
                 )
             }
+
+            invalidateMemoryCaches()
 
             root.optJSONObject("settings")?.let { s ->
                 val hiddenSet = s.optJSONArray("hiddenHomeCatalogKeys")?.let { arr ->

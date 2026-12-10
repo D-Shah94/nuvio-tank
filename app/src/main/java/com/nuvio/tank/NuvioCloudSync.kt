@@ -14,6 +14,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.security.SecureRandom
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class SyncResult(
     val success: Boolean,
@@ -40,6 +41,10 @@ object NuvioCloudSync {
     private const val BASE_URL = "https://api.nuvio.tv"
     private const val API_KEY = "sb_publishable_1Clq8rlTVACkdcZuqr6_AD__xUUC_EN"
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+    private val hydrationRunning = AtomicBoolean(false)
+
+    @Volatile
+    private var collectionsProbeFailedThisSession = false
 
     fun signInSync(context: Context, email: String, password: String): SyncResult {
         val body = JSONObject()
@@ -107,7 +112,7 @@ object NuvioCloudSync {
         }.getOrDefault(session)
     }
 
-    fun syncAllSync(context: Context): SyncResult {
+    fun syncAllSync(context: Context, forceCollectionsProbe: Boolean = false): SyncResult {
         var session = TankStorage.getAccountSession(context)
             ?: return SyncResult(false, "Not signed in to a Nuvio account.")
 
@@ -327,7 +332,12 @@ object NuvioCloudSync {
         }
 
         // 6. Best-effort Nuvio Cloud Collections Pull
-        val syncedCollections = pullCollectionsSync(context, session.accessToken, activeProfile.profileIndex)
+        val syncedCollections = pullCollectionsSync(
+            context,
+            session.accessToken,
+            activeProfile.profileIndex,
+            forceProbe = forceCollectionsProbe
+        )
         val colPart = if (syncedCollections > 0) " • $syncedCollections collections" else ""
 
         return SyncResult(
@@ -336,18 +346,27 @@ object NuvioCloudSync {
         )
     }
 
-    private fun pullCollectionsSync(context: Context, accessToken: String, profileId: Int): Int {
+    private fun pullCollectionsSync(
+        context: Context,
+        accessToken: String,
+        profileId: Int,
+        forceProbe: Boolean = false
+    ): Int {
+        if (!forceProbe && collectionsProbeFailedThisSession) return 0
         val candidates = listOf(
             { postRpc(accessToken, "sync_pull_collections", JSONObject().put("p_profile_id", profileId)) },
             { getRest(accessToken, "/rest/v1/collections?select=*&profile_id=eq.$profileId&order=sort_order") },
             { getRest(accessToken, "/rest/v1/user_collections?select=*&profile_id=eq.$profileId") }
         )
 
+        var any2xx = false
         for (call in candidates) {
             val (code, body) = call()
+            if (code in 200..299) any2xx = true
             if (code in 200..299 && body.trim().length > 2) {
                 val parsed = TankStorage.parseCollectionsArray(body)
                 if (parsed.isNotEmpty()) {
+                    collectionsProbeFailedThisSession = false
                     val existingById = TankStorage.getCollections(context).associateBy { it.id }
                     val merged = parsed.map { incoming ->
                         val prev = existingById[incoming.id]
@@ -358,42 +377,48 @@ object NuvioCloudSync {
                 }
             }
         }
+        if (!any2xx) collectionsProbeFailedThisSession = true
         return 0
     }
 
-    suspend fun syncAll(context: Context): SyncResult = withContext(Dispatchers.IO) {
-        syncAllSync(context)
+    suspend fun syncAll(context: Context, forceCollectionsProbe: Boolean = true): SyncResult = withContext(Dispatchers.IO) {
+        syncAllSync(context, forceCollectionsProbe = forceCollectionsProbe)
     }
 
     /**
      * Hydrates titles & posters for Continue Watching entries synced from Nuvio Cloud
-     * in memory-safe batches of 8 (up to 40 active items).
+     * in memory-safe batches of 8 (up to 40 active items) with single-flight protection
+     * and atomic batch writes to prevent concurrent SharedPreferences clobbering.
      */
-    suspend fun hydrateMissingProgressMeta(context: Context): Boolean = coroutineScope {
-        val missing = TankStorage.getContinueWatching(context)
-            .filter { !it.isCompleted && (it.name.isBlank() || it.poster.isNullOrBlank()) }
-            .take(40)
-        if (missing.isEmpty()) return@coroutineScope false
+    suspend fun hydrateMissingProgressMeta(context: Context): Boolean {
+        if (!hydrationRunning.compareAndSet(false, true)) return false
+        return try {
+            coroutineScope {
+                val missing = TankStorage.getContinueWatching(context)
+                    .filter { !it.isCompleted && (it.name.isBlank() || it.poster.isNullOrBlank()) }
+                    .take(40)
+                if (missing.isEmpty()) return@coroutineScope false
 
-        var anyUpdated = false
-        for (chunk in missing.chunked(8)) {
-            val results = chunk.map { item ->
-                async(Dispatchers.IO) {
-                    val detail = AddonEngine.fetchMeta(context, item.type, item.contentId)
-                    if (detail != null && (detail.meta.name.isNotBlank() || !detail.meta.poster.isNullOrBlank())) {
-                        TankStorage.updateWatchProgressMeta(
-                            context,
-                            item.contentId,
-                            detail.meta.name,
-                            detail.meta.poster
-                        )
-                        true
-                    } else false
+                var anyUpdated = false
+                for (chunk in missing.chunked(8)) {
+                    val fetched = chunk.map { item ->
+                        async(Dispatchers.IO) {
+                            val detail = AddonEngine.fetchMeta(context, item.type, item.contentId)
+                            if (detail != null && (detail.meta.name.isNotBlank() || !detail.meta.poster.isNullOrBlank())) {
+                                item.contentId to (detail.meta.name to detail.meta.poster)
+                            } else null
+                        }
+                    }.awaitAll().filterNotNull().toMap()
+
+                    if (fetched.isNotEmpty() && TankStorage.updateWatchProgressMetaBatch(context, fetched)) {
+                        anyUpdated = true
+                    }
                 }
-            }.awaitAll()
-            if (results.any { it }) anyUpdated = true
+                anyUpdated
+            }
+        } finally {
+            hydrationRunning.set(false)
         }
-        anyUpdated
     }
 
     // --- Official v1.3 Non-Destructive Write RPCs ---
@@ -402,18 +427,21 @@ object NuvioCloudSync {
         val appCtx = context.applicationContext
         if (!TankStorage.getSettings(appCtx).cloudPushEnabled) return
         val session = TankStorage.getAccountSession(appCtx) ?: return
-        if (progress.type != "movie" && progress.type != "series") return
+        if (progress.type != "movie" && progress.type != "series" && progress.type != "anime") return
+        val cloudType = if (progress.type == "anime") {
+            if (progress.season > 0 && progress.episode > 0) "series" else "movie"
+        } else progress.type
 
         Thread({
             runCatching {
                 val entry = JSONObject()
                     .put("content_id", progress.contentId)
-                    .put("content_type", progress.type)
+                    .put("content_type", cloudType)
                     .put("video_id", progress.videoId)
                     .put("position", progress.positionMs)
                     .put("duration", progress.durationMs)
                     .put("last_watched", progress.updatedAt.takeIf { it > 0L } ?: System.currentTimeMillis())
-                if (progress.type == "series" && progress.season > 0 && progress.episode > 0) {
+                if (cloudType == "series" && progress.season > 0 && progress.episode > 0) {
                     entry.put("season", progress.season)
                     entry.put("episode", progress.episode)
                 }

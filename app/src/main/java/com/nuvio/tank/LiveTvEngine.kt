@@ -32,7 +32,9 @@ data class LiveChannel(
     val addonBaseUrl: String? = null,
     val addonType: String? = null,
     val addonChannelId: String? = null,
-    val channelKey: String = buildChannelKey(name, url, addonChannelId)
+    val channelKey: String = buildChannelKey(name, url, addonChannelId),
+    val normalizedName: String = LiveTvEngine.normalizeName(name),
+    val normalizedTvgName: String = if (tvgName.isNotBlank()) LiveTvEngine.normalizeName(tvgName) else ""
 ) {
     companion object {
         fun buildChannelKey(name: String, url: String, addonChannelId: String?): String {
@@ -53,13 +55,19 @@ data class EpgProgramme(
     val endMs: Long
 ) {
     fun timeWindow(): String {
-        val fmt = SimpleDateFormat("HH:mm", Locale.getDefault())
+        val fmt = HH_MM_FMT.get() ?: SimpleDateFormat("HH:mm", Locale.getDefault())
         return "${fmt.format(Date(startMs))}–${fmt.format(Date(endMs))}"
     }
 
     fun progressPercent(nowMs: Long = System.currentTimeMillis()): Int {
         val dur = (endMs - startMs).coerceAtLeast(1L)
         return (((nowMs - startMs) * 100L) / dur).toInt().coerceIn(0, 100)
+    }
+
+    companion object {
+        private val HH_MM_FMT = object : ThreadLocal<SimpleDateFormat>() {
+            override fun initialValue(): SimpleDateFormat = SimpleDateFormat("HH:mm", Locale.getDefault())
+        }
     }
 }
 
@@ -109,26 +117,27 @@ object LiveTvEngine {
         epgNameToId = emptyMap()
     }
 
+    private val NORM_TAG_REGEX = Regex("\\b(uhd|fhd|hd|sd|4k|hevc|raw|vip|uk|us)\\b")
+    private val NORM_NON_ALNUM_REGEX = Regex("[^a-z0-9]")
+
     private fun compact(value: String): String = String(value.toCharArray())
 
-    private fun normalizeName(raw: String): String =
+    fun normalizeName(raw: String): String =
         raw.lowercase()
-            .replace(Regex("\\b(uhd|fhd|hd|sd|4k|hevc|raw|vip|uk|us)\\b"), "")
-            .replace(Regex("[^a-z0-9]"), "")
+            .replace(NORM_TAG_REGEX, "")
+            .replace(NORM_NON_ALNUM_REGEX, "")
 
     fun getNowNext(channel: LiveChannel): EpgNowNext {
         if (epgByChannelId.isEmpty()) return EpgNowNext()
         val nowMs = System.currentTimeMillis()
-        val idCandidates = buildList {
+        val idCandidates = buildList(5) {
             if (channel.tvgId.isNotBlank()) add(channel.tvgId.trim().lowercase())
-            if (channel.tvgName.isNotBlank()) {
-                val n = normalizeName(channel.tvgName)
-                if (n.isNotBlank()) {
-                    epgNameToId[n]?.let { add(it) }
-                    add(n)
-                }
+            val nTvg = channel.normalizedTvgName
+            if (nTvg.isNotBlank()) {
+                epgNameToId[nTvg]?.let { add(it) }
+                add(nTvg)
             }
-            val normName = normalizeName(channel.name)
+            val normName = channel.normalizedName
             if (normName.isNotBlank()) {
                 epgNameToId[normName]?.let { add(it) }
                 add(normName)
@@ -193,7 +202,7 @@ object LiveTvEngine {
             try {
                 val req = Request.Builder()
                     .url(epgUrl)
-                    .header("User-Agent", "NuvioTank/0.7")
+                    .header("User-Agent", "NuvioTank/0.8")
                     .build()
 
                 NetworkClient.httpClient.newCall(req).execute().use { resp ->

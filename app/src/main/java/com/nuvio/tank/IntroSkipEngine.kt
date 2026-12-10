@@ -43,7 +43,7 @@ object IntroSkipEngine {
         runCatching {
             val req = Request.Builder()
                 .url(url)
-                .header("User-Agent", "NuvioTank/0.6")
+                .header("User-Agent", "NuvioTank/0.8")
                 .build()
 
             shortTimeoutClient().newCall(req).execute().use { resp ->
@@ -76,7 +76,7 @@ object IntroSkipEngine {
                 out.sortedBy { it.startMs }
             }
         }.getOrDefault(emptyList()).ifEmpty {
-            if (type == "series" && season == 1 && episode > 0) {
+            if (MediaClassifier.isSeriesLike(type) && season == 1 && episode > 0) {
                 fetchAniSkipSegments(cleanId, episode, autoSkip)
             } else {
                 emptyList()
@@ -90,7 +90,7 @@ object IntroSkipEngine {
             val encId = URLEncoder.encode(imdbId, "UTF-8")
             val mapReq = Request.Builder()
                 .url("https://arm.haglund.dev/api/v2/imdb?id=$encId")
-                .header("User-Agent", "NuvioTank/0.6")
+                .header("User-Agent", "NuvioTank/0.8")
                 .build()
             val malId = client.newCall(mapReq).execute().use { resp ->
                 if (!resp.isSuccessful) return@use -1
@@ -111,7 +111,7 @@ object IntroSkipEngine {
 
             val skipReq = Request.Builder()
                 .url("https://api.aniskip.com/v2/skip-times/$malId/$episode?types=op&types=ed&episodeLength=0")
-                .header("User-Agent", "NuvioTank/0.6")
+                .header("User-Agent", "NuvioTank/0.8")
                 .build()
             client.newCall(skipReq).execute().use { resp ->
                 if (!resp.isSuccessful) return@use emptyList()
@@ -149,7 +149,7 @@ object IntroSkipEngine {
             runCatching {
                 val req = Request.Builder()
                     .url(url)
-                    .header("User-Agent", "NuvioTank/0.6")
+                    .header("User-Agent", "NuvioTank/0.8")
                     .build()
 
                 shortTimeoutClient().newCall(req).execute().use { resp ->
@@ -194,7 +194,7 @@ object IntroSkipEngine {
             val encId = URLEncoder.encode(vid, "UTF-8")
             val req = Request.Builder()
                 .url("https://sponsor.ajay.app/api/branding?videoID=$encId")
-                .header("User-Agent", "NuvioTank/0.6")
+                .header("User-Agent", "NuvioTank/0.8")
                 .build()
             shortTimeoutClient().newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@use null

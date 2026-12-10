@@ -13,13 +13,14 @@ import kotlinx.coroutines.launch
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Shared focus-debounced YouTube stream prefetcher with a 10-minute TTL cache
+ * Shared focus-debounced YouTube stream prefetcher with an 8-entry 10-minute TTL cache,
+ * single-active speculative prefetch cap (protecting Cortex-A7 CPU & avoiding 429s),
  * and in-flight deduplication so pressing Play starts near-instantly.
  */
 object YouTubeStreamPrefetcher {
-    private const val DEBOUNCE_MS = 450L
+    private const val DEBOUNCE_MS = 650L
     private const val TTL_MS = 10L * 60_000L
-    private const val MAX_ENTRIES = 16
+    private const val MAX_ENTRIES = 8
 
     private data class CacheEntry(
         val value: YouTubeResolvedPlayback,
@@ -29,7 +30,15 @@ object YouTubeStreamPrefetcher {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val cache = ConcurrentHashMap<String, CacheEntry>()
     private val inFlight = ConcurrentHashMap<String, Deferred<YouTubeResolvedPlayback>>()
+
+    @Volatile
     private var focusJob: Job? = null
+
+    @Volatile
+    private var activeSpeculativeVid: String? = null
+
+    @Volatile
+    private var activeSpeculativeDeferred: Deferred<YouTubeResolvedPlayback>? = null
 
     fun onVideoFocused(context: Context, videoIdOrUrl: String) {
         val vid = YouTubeEngine.extractVideoId(videoIdOrUrl)
@@ -39,13 +48,29 @@ object YouTubeStreamPrefetcher {
         val appCtx = context.applicationContext
         focusJob = scope.launch {
             delay(DEBOUNCE_MS)
-            startOrJoin(appCtx, vid)
+            // Cancel any previous speculative scrape so at most 1 background prefetch runs at a time
+            val prevVid = activeSpeculativeVid
+            if (prevVid != null && prevVid != vid) {
+                activeSpeculativeDeferred?.cancel()
+                inFlight.remove(prevVid)
+            }
+            val def = startOrJoin(appCtx, vid)
+            activeSpeculativeVid = vid
+            activeSpeculativeDeferred = def
         }
     }
 
-    fun cancelPendingFocus() {
+    fun cancelPendingFocus(exceptVideoId: String? = null) {
         focusJob?.cancel()
         focusJob = null
+        val keepVid = exceptVideoId?.let { YouTubeEngine.extractVideoId(it) }
+        val prevVid = activeSpeculativeVid
+        if (prevVid != null && prevVid != keepVid) {
+            activeSpeculativeDeferred?.cancel()
+            inFlight.remove(prevVid)
+            activeSpeculativeVid = null
+            activeSpeculativeDeferred = null
+        }
     }
 
     fun peekFresh(videoIdOrUrl: String): YouTubeResolvedPlayback? {
@@ -61,6 +86,11 @@ object YouTubeStreamPrefetcher {
     suspend fun getOrResolve(context: Context, videoIdOrUrl: String): YouTubeResolvedPlayback {
         val vid = YouTubeEngine.extractVideoId(videoIdOrUrl)
         peekFresh(vid)?.let { return it }
+        // Promote active speculative job if it matches the clicked video so cancelPendingFocus won't kill it
+        if (activeSpeculativeVid == vid) {
+            activeSpeculativeVid = null
+            activeSpeculativeDeferred = null
+        }
         return startOrJoin(context.applicationContext, vid).await()
     }
 
@@ -83,6 +113,10 @@ object YouTubeStreamPrefetcher {
                 resolved
             } finally {
                 inFlight.remove(vid)
+                if (activeSpeculativeVid == vid) {
+                    activeSpeculativeVid = null
+                    activeSpeculativeDeferred = null
+                }
             }
         }
         inFlight[vid] = deferred
@@ -90,8 +124,9 @@ object YouTubeStreamPrefetcher {
     }
 
     private fun evictIfNeeded() {
-        if (cache.size < MAX_ENTRIES) return
-        val oldestKey = cache.entries.minByOrNull { it.value.storedAtMs }?.key ?: return
-        cache.remove(oldestKey)
+        while (cache.size >= MAX_ENTRIES) {
+            val oldestKey = cache.entries.minByOrNull { it.value.storedAtMs }?.key ?: return
+            cache.remove(oldestKey)
+        }
     }
 }

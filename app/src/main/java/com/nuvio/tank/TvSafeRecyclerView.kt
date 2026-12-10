@@ -11,7 +11,7 @@ import androidx.recyclerview.widget.RecyclerView
 
 /**
  * TV-safe RecyclerView that stops fast D-pad scrolling from leaking focus
- * into the left navigation rail while keeping intentional left-edge navigation intact.
+ * into the left navigation rail while keeping intentional cross-row and left-edge navigation intact.
  */
 class TvSafeRecyclerView @JvmOverloads constructor(
     context: Context,
@@ -24,6 +24,9 @@ class TvSafeRecyclerView @JvmOverloads constructor(
 
     /** Allow D-pad UP at the very top row to move focus to a filter bar above the list. */
     var allowFocusOutTop: Boolean = true
+
+    /** Allow D-pad DOWN at the very bottom row to leave a vertical list (default false to prevent wrap/escape). */
+    var allowFocusOutBottom: Boolean = false
 
     /** Block D-pad RIGHT from escaping past the right edge of the list/grid. */
     var trapRightEdge: Boolean = true
@@ -55,17 +58,25 @@ class TvSafeRecyclerView @JvmOverloads constructor(
         if (focused == null) return super.focusSearch(null, direction)
         val candidate = super.focusSearch(focused, direction)
         val candidateInside = isDescendant(candidate)
+        val lm = layoutManager
+        val isHorizontalRow = lm is LinearLayoutManager &&
+            lm !is GridLayoutManager &&
+            lm.orientation == HORIZONTAL
 
         when (direction) {
             View.FOCUS_DOWN -> {
-                if (candidate == null || isSidebarView?.invoke(candidate) == true) return focused
-                if (!candidateInside && canScrollVertically(1)) return focused
-                if (!candidateInside) return focused
+                if (candidate != null && isSidebarView?.invoke(candidate) == true) return focused
+                if (!isHorizontalRow) {
+                    if (candidate == null) return focused
+                    if (!candidateInside && (canScrollVertically(1) || !allowFocusOutBottom)) return focused
+                }
             }
             View.FOCUS_UP -> {
                 if (candidate != null && isSidebarView?.invoke(candidate) == true) return focused
-                if (!candidateInside && canScrollVertically(-1)) return focused
-                if (!candidateInside && !allowFocusOutTop) return focused
+                if (!isHorizontalRow) {
+                    if (!candidateInside && canScrollVertically(-1)) return focused
+                    if (!candidateInside && !allowFocusOutTop) return focused
+                }
             }
             View.FOCUS_RIGHT -> {
                 if (trapRightEdge && !candidateInside) return focused

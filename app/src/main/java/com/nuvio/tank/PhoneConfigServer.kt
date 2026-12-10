@@ -64,11 +64,12 @@ class PhoneConfigServer(
             )
         }
 
-        // 3. Direct File-Upload Backup Restore (no clipboard/textarea limit)
+        // 3. Direct File-Upload Backup Restore (multipart/form-data or raw JSON via NanoHTTPD parseBody)
         if (session.method == Method.POST && uri == "/api/restore") {
             return runCatching {
-                val rawJson = readRawBody(session)
+                val (rawJson, pinParam) = readUploadedJson(session)
                 val pin = session.headers["x-backup-pin"]?.trim()
+                    ?: pinParam
                     ?: session.parameters["pin"]?.firstOrNull().orEmpty().trim()
                 val (ok, msg) = TankStorage.importBackupJson(context, rawJson, pin)
                 if (ok) onConfigChanged()
@@ -79,10 +80,10 @@ class PhoneConfigServer(
             }
         }
 
-        // 4. Direct File-Upload Nuvio Collections Import (matches Desktop Nuvio / Kaptain export)
+        // 4. Direct File-Upload Nuvio / Kaptain Collections Import (multipart/form-data or raw JSON)
         if (session.method == Method.POST && uri == "/api/import-collections") {
             return runCatching {
-                val rawJson = readRawBody(session)
+                val (rawJson, _) = readUploadedJson(session)
                 val (ok, msg) = TankStorage.importCollectionsJson(context, rawJson)
                 if (ok) onConfigChanged()
                 val status = if (ok) Response.Status.OK else Response.Status.BAD_REQUEST
@@ -110,20 +111,48 @@ class PhoneConfigServer(
         return serveSetupPage(session)
     }
 
-    private fun readRawBody(session: IHTTPSession, maxBytes: Int = 20 * 1024 * 1024): String {
-        val contentLength = session.headers["content-length"]?.toIntOrNull() ?: 0
-        if (contentLength <= 0 || contentLength > maxBytes) {
-            throw IllegalArgumentException("Invalid upload size ($contentLength bytes)")
+    /**
+     * Reads uploaded JSON safely through NanoHTTPD's `parseBody(files)` so `splitbyte` header
+     * buffering is properly reset and large files (like 2.65 MB Kaptain backups) stream via temp files.
+     */
+    private fun readUploadedJson(session: IHTTPSession, maxBytes: Long = 8L * 1024L * 1024L): Pair<String, String?> {
+        val files = HashMap<String, String>()
+        session.parseBody(files)
+        val pin = session.parameters["pin"]?.firstOrNull()?.trim()
+
+        val tempPaths = mutableListOf<File>()
+        try {
+            val filePath = files["file"] ?: files["backup_file"] ?: files["collections_file"]
+            if (!filePath.isNullOrBlank()) {
+                val f = File(filePath)
+                tempPaths.add(f)
+                if (!f.isFile || f.length() <= 0L) throw IllegalArgumentException("Empty file uploaded")
+                if (f.length() > maxBytes) {
+                    throw IllegalArgumentException("File exceeds ${maxBytes / (1024 * 1024)} MB safety cap")
+                }
+                return f.readText(Charsets.UTF_8) to pin
+            }
+
+            val postData = files["postData"]
+            if (!postData.isNullOrBlank()) {
+                val maybeFile = File(postData)
+                if (maybeFile.isFile) {
+                    tempPaths.add(maybeFile)
+                    if (maybeFile.length() > maxBytes) {
+                        throw IllegalArgumentException("Payload exceeds ${maxBytes / (1024 * 1024)} MB safety cap")
+                    }
+                    return maybeFile.readText(Charsets.UTF_8) to pin
+                }
+                if (postData.length.toLong() > maxBytes) {
+                    throw IllegalArgumentException("Payload exceeds ${maxBytes / (1024 * 1024)} MB safety cap")
+                }
+                return postData to pin
+            }
+
+            throw IllegalArgumentException("No JSON file or payload received")
+        } finally {
+            tempPaths.forEach { runCatching { it.delete() } }
         }
-        val buffer = ByteArray(contentLength)
-        var read = 0
-        val input = session.inputStream
-        while (read < contentLength) {
-            val n = input.read(buffer, read, contentLength - read)
-            if (n <= 0) break
-            read += n
-        }
-        return String(buffer, 0, read, Charsets.UTF_8)
     }
 
     private fun serveRemotePage(session: IHTTPSession): Response {
@@ -471,6 +500,14 @@ class PhoneConfigServer(
                         statusMsg = "Audio & Anime language preferences updated"
                         onConfigChanged()
                     }
+                    "save_collection_keys" -> {
+                        val tmdb = session.parameters["tmdb_key"]?.firstOrNull().orEmpty().trim()
+                        val trakt = session.parameters["trakt_client_id"]?.firstOrNull().orEmpty().trim()
+                        TankStorage.setTmdbApiKey(context, tmdb)
+                        TankStorage.setTraktClientId(context, trakt)
+                        statusMsg = "Saved Collections API keys (TMDB${if (trakt.isNotBlank()) " & Trakt" else ""})"
+                        onConfigChanged()
+                    }
                 }
             }.onFailure {
                 statusMsg = "Error: ${it.message}"
@@ -481,6 +518,8 @@ class PhoneConfigServer(
         val account = TankStorage.getAccountSession(context)
         val addons = TankStorage.getAddons(context)
         val collections = TankStorage.getCollections(context)
+        val tmdbApiKey = TankStorage.getTmdbApiKey(context)
+        val traktClientId = TankStorage.getTraktClientId(context)
         val m3uUrl = TankStorage.getM3uUrl(context)
         val epgUrl = TankStorage.getEpgUrl(context)
         val xtream = TankStorage.getXtreamConfig(context)
@@ -609,7 +648,7 @@ class PhoneConfigServer(
             <html>
             <head>
               <meta name="viewport" content="width=device-width,initial-scale=1"/>
-              <title>Nuvio Tank Companion</title>
+              <title>Nuvio Tank Local Dashboard</title>
               <style>
                 * { box-sizing: border-box; }
                 body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #0A0B11; color: #F4F6FA; max-width: 700px; margin: 16px auto; padding: 0 16px 48px; }
@@ -643,7 +682,7 @@ class PhoneConfigServer(
                 <a class="tab active" href="/">⚙ Setup & Addons</a>
               </div>
               <h2>Nuvio Tank Local Dashboard</h2>
-              <div class="sub">v0.8.0 • LAN Remote, IPTV EPG, Collections Import, Subtitle Fonts & File Backup</div>
+              <div class="sub">v0.8.1 • LAN Remote, IPTV EPG, Kaptain Collections Import, Subtitle Fonts & File Backup</div>
               ${if (statusMsg.isNotBlank()) "<div class='msg'>${escapeHtml(statusMsg)}</div>" else ""}
 
               <h3>▶ Play on TV Now (Remote Cast)</h3>
@@ -729,13 +768,21 @@ class PhoneConfigServer(
               <h3>Installed Addons (${addons.size})</h3>
               $addonRows
 
-              <h3>7. Nuvio Collections Import (${collections.size} loaded)</h3>
-              <div class="sub" style="margin-bottom:8px">Import a collections JSON exported from Desktop Nuvio / Kaptain.stream if not auto-synced via cloud.</div>
-              <div style="display:flex;gap:8px;align-items:center">
+              <h3>7. Nuvio / Kaptain Collections Import (${collections.size} loaded)</h3>
+              <div class="sub" style="margin-bottom:8px">Import a collections JSON or full <code>kaptain-profile-backup</code> .json exported from Desktop Nuvio / Kaptain.stream.</div>
+              <div style="display:flex;gap:8px;align-items:center;margin-bottom:10px">
                 <input type="file" id="collectionsFile" accept=".json,application/json"/>
                 <button type="button" class="secondary" onclick="uploadCollections()">Import File</button>
               </div>
-              <div id="collectionsStatus" class="status-note"></div>
+              <div id="collectionsStatus" class="status-note" style="margin-bottom:10px"></div>
+              <form method="post" style="background:#171A27;border:1px solid #262B3E;padding:12px;border-radius:10px">
+                <input type="hidden" name="action" value="save_collection_keys"/>
+                <div class="addon-tags" style="margin-bottom:6px">TMDB API Key (v3 Key or v4 Read Token — required for TMDB Discover/Collection folders) • Status: <strong>${if (tmdbApiKey.isNotBlank()) "Saved" else "Not set"}</strong></div>
+                <input type="password" name="tmdb_key" value="${escapeHtml(tmdbApiKey)}" placeholder="TMDB API Key or Bearer Read Access Token" style="margin-bottom:8px"/>
+                <div class="addon-tags" style="margin-bottom:6px">Optional Trakt Client ID (for Trakt-backed folders like Awards) • Status: <strong>${if (traktClientId.isNotBlank()) "Saved" else "Not set"}</strong></div>
+                <input type="password" name="trakt_client_id" value="${escapeHtml(traktClientId)}" placeholder="Optional Trakt Client ID" style="margin-bottom:10px"/>
+                <button type="submit" class="secondary">Save Collections API Keys</button>
+              </form>
 
               <h3>8. Backup & File Restore (Optional AES-GCM PIN Encryption)</h3>
               <form method="get" action="/backup.json" style="display:flex;gap:8px;margin-bottom:12px">
@@ -762,14 +809,13 @@ class PhoneConfigServer(
                   status.style.color = '#00E5FF';
                   status.textContent = 'Uploading and restoring...';
                   try {
-                    const text = await fileInput.files[0].text();
+                    const form = new FormData();
+                    form.append('file', fileInput.files[0]);
+                    form.append('pin', pinInput.value.trim());
                     const res = await fetch('/api/restore', {
                       method: 'POST',
-                      headers: {
-                        'Content-Type': 'application/json',
-                        'X-Backup-Pin': pinInput.value.trim()
-                      },
-                      body: text
+                      headers: { 'X-Backup-Pin': pinInput.value.trim() },
+                      body: form
                     });
                     const msg = await res.text();
                     status.style.color = res.ok ? '#A7F3D0' : '#FECACA';
@@ -790,13 +836,13 @@ class PhoneConfigServer(
                     return;
                   }
                   status.style.color = '#00E5FF';
-                  status.textContent = 'Importing collections...';
+                  status.textContent = 'Uploading and importing collections...';
                   try {
-                    const text = await fileInput.files[0].text();
+                    const form = new FormData();
+                    form.append('file', fileInput.files[0]);
                     const res = await fetch('/api/import-collections', {
                       method: 'POST',
-                      headers: { 'Content-Type': 'application/json' },
-                      body: text
+                      body: form
                     });
                     const msg = await res.text();
                     status.style.color = res.ok ? '#A7F3D0' : '#FECACA';

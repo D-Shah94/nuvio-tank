@@ -6,9 +6,11 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
 import android.text.TextUtils
@@ -82,7 +84,11 @@ class MainActivity : AppCompatActivity() {
 
     private var activeSection = Section.HOME
     private var activeSettingsPage = SettingsPage.HUB
+    private var lastSettingsHubFocusPage = SettingsPage.HOME_LAYOUT
     private var activeCollectionFolder: Pair<String, NuvioCollectionFolder>? = null
+
+    private var cachedLanQrUrl: String = ""
+    private var cachedLanQrBitmap: Bitmap? = null
 
     private val navButtons = mutableMapOf<Section, Button>()
     private lateinit var railScroll: ScrollView
@@ -143,7 +149,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(UiHelpers.dp(context, 8), 0, 0, UiHelpers.dp(context, 2))
         }
         clockProfileTv = TextView(this).apply {
-            text = "v0.8.0"
+            text = "v0.8.1"
             setTextColor(ThemeColors.TEXT_SECONDARY)
             textSize = 10.5f
             maxLines = 1
@@ -264,14 +270,15 @@ class MainActivity : AppCompatActivity() {
         val browseType = intent.getStringExtra("open_browse_type")
         val browseGenre = intent.getStringExtra("open_browse_genre")
         if (!browseType.isNullOrBlank()) {
-            activeSection = if (browseType == "series") Section.SERIES else Section.MOVIES
+            val isSeriesLike = MediaClassifier.isSeriesLike(browseType)
+            activeSection = if (isSeriesLike) Section.SERIES else Section.MOVIES
             activeCollectionFolder = null
             updateRailStyles()
             loadJob?.cancel()
             homeRowsAdapter = null
             focusedCardAction = null
             contentHost.removeAllViews()
-            renderBrowseGrid(browseType, initialGenre = browseGenre ?: "All")
+            renderBrowseGrid(if (isSeriesLike) "series" else "movie", initialGenre = browseGenre ?: "All")
         }
     }
 
@@ -354,7 +361,7 @@ class MainActivity : AppCompatActivity() {
         val time = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
         val acc = TankStorage.getAccountSession(this)
         val profName = acc?.profiles?.firstOrNull { it.profileIndex == acc.activeProfileIndex }?.name
-        clockProfileTv.text = if (!profName.isNullOrBlank()) "$time  •  $profName" else "$time  •  v0.8.0"
+        clockProfileTv.text = if (!profName.isNullOrBlank()) "$time  •  $profName" else "$time  •  v0.8.1"
     }
 
     private fun applyLiveTvVisibility() {
@@ -380,6 +387,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun openSettingsPage(page: SettingsPage) {
         activeSection = Section.SETTINGS
+        if (page != SettingsPage.HUB) lastSettingsHubFocusPage = page
         activeSettingsPage = page
         updateRailStyles()
         renderCurrentSection()
@@ -579,7 +587,13 @@ class MainActivity : AppCompatActivity() {
         fun updateHeroForCard(card: RowCard) {
             heroTitle.text = card.meta.name
             val metaParts = buildList {
-                add(if (card.meta.type == "series") "Series" else "Movie")
+                add(
+                    when {
+                        card.meta.type.equals("anime", true) -> "Anime"
+                        card.meta.type.equals("series", true) -> "Series"
+                        else -> "Movie"
+                    }
+                )
                 if (card.meta.releaseInfo.isNotBlank()) add(card.meta.releaseInfo)
                 if (card.meta.imdbRating.isNotBlank()) add("★ ${card.meta.imdbRating}")
                 card.progress?.let { w ->
@@ -747,28 +761,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // COLLECTION FOLDER BROWSER (Opened from Home Collection Tiles)
+    // COLLECTION FOLDER BROWSER (Addon + TMDB + Trakt + Sub-List Picker)
     // =========================================================================
-
-    private fun resolveCollectionSourceBaseUrl(src: NuvioCollectionSource): String {
-        val addons = TankStorage.getAddons(this)
-        if (src.addonId.contains("cinemeta", ignoreCase = true)) {
-            return TankStorage.DEFAULT_CINEMETA.removeSuffix("/manifest.json")
-        }
-        val byExactId = addons.firstOrNull {
-            src.addonId.isNotBlank() &&
-                (it.addonId.equals(src.addonId, ignoreCase = true) ||
-                    it.name.equals(src.addonId, ignoreCase = true))
-        }
-        if (byExactId != null) return byExactId.baseUrl
-
-        val byCatalogId = addons.firstOrNull { addon ->
-            addon.catalogs.any { it.id.equals(src.catalogId, ignoreCase = true) && it.type.equals(src.type, ignoreCase = true) }
-        } ?: addons.firstOrNull { addon ->
-            addon.catalogs.any { it.id.equals(src.catalogId, ignoreCase = true) }
-        }
-        return byCatalogId?.baseUrl ?: TankStorage.DEFAULT_CINEMETA.removeSuffix("/manifest.json")
-    }
 
     private fun openCollectionFolder(collectionTitle: String, folder: NuvioCollectionFolder) {
         loadJob?.cancel()
@@ -821,6 +815,24 @@ class MainActivity : AppCompatActivity() {
             ellipsize = TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
+
+        // Sub-list picker when a Kaptain folder contains multiple named sources (e.g. "New Action Movies", "Bad Boys Collection")
+        var selectedSourceIdx = -1 // -1 = combined top sources
+        val sourcePickerBtn = Button(this).apply {
+            text = "List: Combined ▾"
+            isAllCaps = false
+            setTextColor(ThemeColors.ACCENT)
+            textSize = 12f
+            background = UiHelpers.focusableBg(context)
+            val h = UiHelpers.dp(context, 12)
+            val v = UiHelpers.dp(context, 6)
+            setPadding(h, v, h, v)
+            visibility = if (folder.sources.size > 1) View.VISIBLE else View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { leftMargin = UiHelpers.dp(context, 10) }
+        }
+        headerRow.addView(sourcePickerBtn)
         container.addView(headerRow)
 
         val statusTv = TextView(this).apply {
@@ -847,31 +859,70 @@ class MainActivity : AppCompatActivity() {
         container.addView(grid)
         contentHost.addView(container)
 
-        loadJob = scope.launch {
-            val hideUnreleased = TankStorage.getSettings(this@MainActivity).hideUnreleasedOnHome
-            val results = folder.sources.take(6).map { src ->
-                async {
-                    val base = resolveCollectionSourceBaseUrl(src)
-                    AddonEngine.fetchCatalog(
-                        type = src.type,
-                        catalogId = src.catalogId,
-                        baseUrl = base,
-                        genre = src.genre,
-                        timeoutSec = 10L
-                    )
-                }
-            }.awaitAll().flatten().distinctBy { it.id }.let { list ->
-                if (hideUnreleased) list.filterNot { AddonEngine.isLikelyUnreleased(it.releaseInfo) } else list
-            }
-
-            gridAdapter.submit(results)
-            statusTv.text = if (results.isEmpty()) {
-                "No titles returned for ${folder.title}. Make sure its backing addon is installed."
+        fun loadSelectedSources(focusGridAfter: Boolean) {
+            loadJob?.cancel()
+            val chosen = if (selectedSourceIdx in folder.sources.indices) {
+                listOf(folder.sources[selectedSourceIdx])
             } else {
-                "${results.size} titles in ${folder.title}"
+                folder.sources
             }
-            if (results.isNotEmpty()) grid.requestFocus() else backBtn.requestFocus()
+            val listTitle = if (selectedSourceIdx in folder.sources.indices) {
+                folder.sources[selectedSourceIdx].displayLabel
+            } else {
+                folder.title
+            }
+            sourcePickerBtn.text = if (selectedSourceIdx in folder.sources.indices) {
+                "List: ${listTitle.take(22)} ▾"
+            } else {
+                "List: Combined (${folder.sources.size}) ▾"
+            }
+            statusTv.text = "Loading $listTitle..."
+
+            loadJob = scope.launch {
+                val hideUnreleased = TankStorage.getSettings(this@MainActivity).hideUnreleasedOnHome
+                val res = CollectionEngine.fetchSources(
+                    context = this@MainActivity,
+                    sources = chosen,
+                    hideUnreleased = hideUnreleased,
+                    maxSources = if (selectedSourceIdx >= 0) 1 else 6
+                )
+                gridAdapter.submit(res.items)
+                statusTv.text = when {
+                    res.items.isNotEmpty() -> {
+                        val note = when {
+                            res.missingTmdbKey -> " • Add TMDB API Key on Local Dashboard (http://$serverIp:8765) for more"
+                            res.missingTraktKey -> " • Add Trakt Client ID on Local Dashboard for Trakt lists"
+                            else -> ""
+                        }
+                        "${res.items.size} titles in $listTitle$note"
+                    }
+                    res.missingTmdbKey -> "This folder uses TMDB Discover/Lists. Add a free TMDB API key in Section 7 of Local Dashboard (http://$serverIp:8765)."
+                    res.missingTraktKey -> "This folder uses Trakt Lists. Add a Trakt Client ID in Section 7 of Local Dashboard (http://$serverIp:8765)."
+                    else -> "No titles returned for $listTitle. Check installed addons or API keys."
+                }
+                if (focusGridAfter) {
+                    if (res.items.isNotEmpty()) grid.requestFocus() else backBtn.requestFocus()
+                }
+            }
         }
+
+        sourcePickerBtn.setOnClickListener {
+            val options = listOf("Combined (Top ${folder.sources.size.coerceAtMost(6)} Lists)") +
+                folder.sources.mapIndexed { idx, s -> "${idx + 1}. ${s.displayLabel} [${s.provider.uppercase()}]" }
+            val curIdx = if (selectedSourceIdx in folder.sources.indices) selectedSourceIdx + 1 else 0
+            UiHelpers.showTvPickerDialog(
+                context = this,
+                title = "${folder.title} Lists (${folder.sources.size})",
+                options = options,
+                selectedIndex = curIdx,
+                restoreFocusTo = sourcePickerBtn
+            ) { picked ->
+                selectedSourceIdx = if (picked == 0) -1 else picked - 1
+                loadSelectedSources(focusGridAfter = false)
+            }
+        }
+
+        loadSelectedSources(focusGridAfter = true)
     }
 
     // =========================================================================
@@ -1594,14 +1645,14 @@ class MainActivity : AppCompatActivity() {
         loadJob = scope.launch {
             // Prioritize Continue Watching first so currently airing shows you're actively watching are always checked
             val cwSeries = TankStorage.getContinueWatching(this@MainActivity)
-                .filter { it.type == "series" || it.type == "anime" }
-                .map { it.contentId }
+                .filter { MediaClassifier.isSeriesLike(it.type) }
+                .map { it.contentId to it.type }
             val libSeries = TankStorage.getLibrary(this@MainActivity)
-                .filter { it.type == "series" || it.type == "anime" }
-                .map { it.id }
+                .filter { MediaClassifier.isSeriesLike(it.type) }
+                .map { it.id to it.type }
 
-            val seriesIds = (cwSeries + libSeries).distinct().take(60)
-            if (seriesIds.isEmpty()) {
+            val seriesTargets = (cwSeries + libSeries).distinctBy { it.first }.take(60)
+            if (seriesTargets.isEmpty()) {
                 statusTv.text = "Add TV series or anime to your Library (or start watching them) to populate your Release Calendar."
                 return@launch
             }
@@ -1620,9 +1671,12 @@ class MainActivity : AppCompatActivity() {
 
             val entries = mutableListOf<CalendarEntry>()
             var scanned = 0
-            for (batch in seriesIds.chunked(10)) {
-                val details = batch.map { sid ->
-                    async { AddonEngine.fetchMeta(this@MainActivity, "series", sid) }
+            for (batch in seriesTargets.chunked(10)) {
+                val details = batch.map { (sid, sType) ->
+                    async {
+                        AddonEngine.fetchMeta(this@MainActivity, sType, sid)
+                            ?: if (sType != "series") AddonEngine.fetchMeta(this@MainActivity, "series", sid) else null
+                    }
                 }.awaitAll().filterNotNull()
                 scanned += batch.size
 
@@ -1667,12 +1721,12 @@ class MainActivity : AppCompatActivity() {
                     if (recent.isNotEmpty()) add(CalendarSection("Recently Aired (${recent.size})", recent))
                 }
                 sectionAdapter.submit(sections)
-                statusTv.text = if (scanned < seriesIds.size) {
-                    "Scanning $scanned/${seriesIds.size} tracked shows • ${entries.size} episodes found..."
+                statusTv.text = if (scanned < seriesTargets.size) {
+                    "Scanning $scanned/${seriesTargets.size} tracked shows • ${entries.size} episodes found..."
                 } else if (entries.isEmpty()) {
-                    "No upcoming or recent episodes (-14 / +45 days) across your ${seriesIds.size} tracked shows."
+                    "No upcoming or recent episodes (-14 / +45 days) across your ${seriesTargets.size} tracked shows."
                 } else {
-                    "${entries.size} episodes across ${seriesIds.size} tracked series"
+                    "${entries.size} episodes across ${seriesTargets.size} tracked series"
                 }
             }
         }
@@ -1950,7 +2004,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun playYouTubeVideo(video: YouTubeVideoItem) {
         TankStorage.recordYouTubeHistory(this, video)
-        YouTubeStreamPrefetcher.cancelPendingFocus()
+        YouTubeStreamPrefetcher.cancelPendingFocus(exceptVideoId = video.videoId)
 
         // Cache hit -> launch straight into PlayerActivity with 0 extraction wait
         val cached = YouTubeStreamPrefetcher.peekFresh(video.videoId)
@@ -2185,7 +2239,7 @@ class MainActivity : AppCompatActivity() {
 
         val allLib = TankStorage.getLibrary(this)
         val movieCount = allLib.count { it.type == "movie" }
-        val seriesCount = allLib.count { it.type == "series" }
+        val seriesCount = allLib.count { MediaClassifier.isSeriesLike(it.type) }
 
         val headerRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -2288,7 +2342,11 @@ class MainActivity : AppCompatActivity() {
             }
             val q = filterInput.text.toString().trim()
             val filtered = allLib
-                .filter { libraryFilterType == "all" || it.type == libraryFilterType }
+                .filter {
+                    libraryFilterType == "all" ||
+                        (libraryFilterType == "series" && MediaClassifier.isSeriesLike(it.type)) ||
+                        it.type == libraryFilterType
+                }
                 .filter { q.isBlank() || it.name.contains(q, ignoreCase = true) }
                 .map { MetaItem(it.id, it.type, it.name, it.poster, releaseInfo = it.releaseInfo) }
 
@@ -2335,7 +2393,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // CATEGORIZED SETTINGS HUB & SUB-PAGES (Decluttered v0.8.0 Architecture)
+    // CATEGORIZED SETTINGS HUB & SUB-PAGES (Decluttered v0.8.1 Architecture)
     // =========================================================================
 
     private fun renderSettingsRouter() {
@@ -2354,6 +2412,7 @@ class MainActivity : AppCompatActivity() {
         page: SettingsPage,
         showBack: Boolean = true
     ): Pair<ScrollView, LinearLayout> {
+        contentHost.removeAllViews()
         val scroll = ScrollView(this).apply {
             val pad = UiHelpers.dp(context, 20)
             setPadding(pad, UiHelpers.dp(context, 16), pad, pad)
@@ -2421,6 +2480,7 @@ class MainActivity : AppCompatActivity() {
         title: String,
         subtitle: String,
         valueProvider: () -> String,
+        onRegisterRefresh: ((() -> Unit) -> Unit)? = null,
         onClick: (rowView: View, refreshValue: () -> Unit) -> Unit
     ): View {
         val valTv = TextView(this).apply {
@@ -2430,6 +2490,7 @@ class MainActivity : AppCompatActivity() {
             typeface = Typeface.DEFAULT_BOLD
         }
         val refreshValue = { valTv.text = valueProvider() }
+        onRegisterRefresh?.invoke(refreshValue)
 
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -2473,35 +2534,37 @@ class MainActivity : AppCompatActivity() {
         val cols = TankStorage.getCollections(this)
         val addons = TankStorage.getAddons(this)
 
-        val firstRow = addSettingRow(
+        val hubRows = LinkedHashMap<SettingsPage, View>()
+
+        hubRows[SettingsPage.HOME_LAYOUT] = addSettingRow(
             col,
             "Home Layout",
             "Hero banner, Cinemeta toggle, hide unreleased & toggle individual addon catalogs",
             { if (s.showCinemetaOnHome) "Cinemeta ON  ▸" else "Cinemeta OFF  ▸" }
         ) { _, _ -> openSettingsPage(SettingsPage.HOME_LAYOUT) }
 
-        addSettingRow(
+        hubRows[SettingsPage.COLLECTIONS] = addSettingRow(
             col,
             "Collections",
             "Folder-based Home rows synced from Nuvio Cloud or imported via Local Dashboard",
             { "${cols.count { it.enabled }} / ${cols.size} visible  ▸" }
         ) { _, _ -> openSettingsPage(SettingsPage.COLLECTIONS) }
 
-        addSettingRow(
+        hubRows[SettingsPage.PLAYBACK] = addSettingRow(
             col,
             "Playback, Audio & Subtitles",
             "Movies/TV audio (${s.preferredAudioLang.uppercase()}) • Anime (${AnimeAudioMode.fromKey(s.preferredAnimeAudioLang).label}) • Subtitles & Skip",
             { "Configure  ▸" }
         ) { _, _ -> openSettingsPage(SettingsPage.PLAYBACK) }
 
-        addSettingRow(
+        hubRows[SettingsPage.LIVE_TV] = addSettingRow(
             col,
             "Live TV (IPTV)",
             "Sidebar toggle, Hide 4K channels (Fire TV Stick hardware safe) & EPG cache",
             { if (s.hide4kLiveChannels) "4K Hidden  ▸" else "All Channels  ▸" }
         ) { _, _ -> openSettingsPage(SettingsPage.LIVE_TV) }
 
-        addSettingRow(
+        hubRows[SettingsPage.ACCOUNTS] = addSettingRow(
             col,
             "Accounts, QR & Addons",
             if (acc != null) "Signed in: ${acc.email} • ${addons.size} addons • Local Phone Dashboard"
@@ -2509,14 +2572,15 @@ class MainActivity : AppCompatActivity() {
             { "${addons.size} addons  ▸" }
         ) { _, _ -> openSettingsPage(SettingsPage.ACCOUNTS) }
 
-        addSettingRow(
+        hubRows[SettingsPage.SYSTEM] = addSettingRow(
             col,
             "Appearance, Network & System",
             "Accent color (${ThemeColors.accentLabel(s.accentColor)}), DoH (${s.dohProvider}), caches & RAM info",
-            { "v0.8.0  ▸" }
+            { "v0.8.1  ▸" }
         ) { _, _ -> openSettingsPage(SettingsPage.SYSTEM) }
 
-        firstRow.post { firstRow.requestFocus() }
+        val targetFocus = hubRows[lastSettingsHubFocusPage] ?: hubRows.values.firstOrNull()
+        targetFocus?.post { targetFocus.requestFocus() }
     }
 
     private fun renderSettingsHomeLayout() {
@@ -2629,6 +2693,8 @@ class MainActivity : AppCompatActivity() {
                 setPadding(UiHelpers.dp(context, 4), UiHelpers.dp(context, 6), 0, 0)
             })
         } else {
+            val catRefreshers = mutableListOf<() -> Unit>()
+
             addSettingRow(
                 col,
                 "Hide All Raw Addon Catalogs (Keep Collections Only)",
@@ -2638,8 +2704,8 @@ class MainActivity : AppCompatActivity() {
                 val allKeys = allAddonCats.map { (a, c) -> TankStorage.catalogKey(a.manifestUrl, c.type, c.id) }.toSet()
                 TankStorage.updateSettings(this) { it.copy(hiddenHomeCatalogKeys = allKeys) }
                 cachedHomeCatalogRows = emptyList()
+                catRefreshers.forEach { it() }
                 UiHelpers.showQuickToast(this, "Hid all raw addon catalogs on Home")
-                renderSettingsRouter()
             }
 
             addSettingRow(
@@ -2650,8 +2716,8 @@ class MainActivity : AppCompatActivity() {
             ) { _, _ ->
                 TankStorage.updateSettings(this) { it.copy(hiddenHomeCatalogKeys = emptySet()) }
                 cachedHomeCatalogRows = emptyList()
+                catRefreshers.forEach { it() }
                 UiHelpers.showQuickToast(this, "All addon catalogs visible on Home")
-                renderSettingsRouter()
             }
 
             allAddonCats.forEach { (addon, cat) ->
@@ -2660,7 +2726,8 @@ class MainActivity : AppCompatActivity() {
                     col,
                     "${cat.name} (${cat.type.replaceFirstChar { it.uppercase() }})",
                     addon.name,
-                    { if (key in TankStorage.getSettings(this).hiddenHomeCatalogKeys) "Hidden" else "Visible" }
+                    { if (key in TankStorage.getSettings(this).hiddenHomeCatalogKeys) "Hidden" else "Visible" },
+                    onRegisterRefresh = { r -> catRefreshers.add(r) }
                 ) { _, refresh ->
                     TankStorage.updateSettings(this) { cur ->
                         val nextSet = cur.hiddenHomeCatalogKeys.toMutableSet()
@@ -2674,51 +2741,74 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun renderSettingsCollections() {
-        val (_, col) = createSettingsPageContainer(SettingsPage.COLLECTIONS)
+    private fun renderSettingsCollections(restoreScrollY: Int = 0, restoreFocusKey: String? = null) {
+        val (scroll, col) = createSettingsPageContainer(SettingsPage.COLLECTIONS)
         val collections = TankStorage.getCollections(this)
         val totalFolders = collections.sumOf { it.folders.size }
+        val tmdbSet = TankStorage.getTmdbApiKey(this).isNotBlank()
+        val traktSet = TankStorage.getTraktClientId(this).isNotBlank()
+        val focusTargets = HashMap<String, View>()
 
-        addSettingRow(
+        val syncRow = addSettingRow(
             col,
             "Sync Collections from Nuvio Cloud",
-            "Currently loaded: ${collections.size} collections ($totalFolders folders). You can also upload a Desktop Nuvio JSON on the Local Phone Dashboard.",
+            "Loaded: ${collections.size} collections ($totalFolders folders) • TMDB: ${if (tmdbSet) "Ready" else "Not set"} • Trakt: ${if (traktSet) "Ready" else "Not set"}.\nImport Kaptain / Desktop Nuvio JSON & API keys on Local Phone Dashboard (http://$serverIp:8765 → Section 7).",
             { "Sync Now" }
         ) { _, _ ->
             if (TankStorage.getAccountSession(this) == null) {
                 UiHelpers.showQuickToast(this, "Sign into Nuvio Cloud under Accounts first")
                 return@addSettingRow
             }
+            val sy = scroll.scrollY
             UiHelpers.showQuickToast(this, "Syncing Nuvio Cloud...")
             scope.launch {
-                val res = NuvioCloudSync.syncAll(this@MainActivity)
+                val res = NuvioCloudSync.syncAll(this@MainActivity, forceCollectionsProbe = true)
                 UiHelpers.showQuickToast(this@MainActivity, res.summary, long = true)
-                renderSettingsRouter()
+                renderSettingsCollections(restoreScrollY = sy, restoreFocusKey = "col_sync")
             }
         }
+        focusTargets["col_sync"] = syncRow
 
         if (collections.isEmpty()) {
             col.addView(TextView(this).apply {
-                text = "No Collections synced yet.\n\n• If your Nuvio account uses Collections (e.g. from kaptain.stream), tap Sync Now above.\n• You can also export Collections JSON from Desktop Nuvio and upload the file on your Local Phone Dashboard (http://$serverIp:8765 → Section 7)."
+                text = "No Collections synced yet.\n\n• If your Nuvio account uses Collections (e.g. from kaptain.stream), tap Sync Now above.\n• You can also upload a Kaptain / Desktop Nuvio backup JSON and configure TMDB / Trakt keys on your Local Phone Dashboard (http://$serverIp:8765 → Section 7)."
                 setTextColor(ThemeColors.TEXT_SECONDARY)
                 textSize = 12.5f
                 setPadding(UiHelpers.dp(context, 4), UiHelpers.dp(context, 12), 0, 0)
             })
-            return
+        } else {
+            addCategoryHeader(col, "YOUR COLLECTIONS (${collections.size})")
+            val enabledMap = collections.associate { it.id to it.enabled }.toMutableMap()
+            collections.forEach { item ->
+                val pinTag = if (item.pinned) " • Pinned" else ""
+                val tmdbCount = item.folders.sumOf { f -> f.sources.count { it.provider.equals("tmdb", true) } }
+                val traktCount = item.folders.sumOf { f -> f.sources.count { it.provider.equals("trakt", true) } }
+                val srcSummary = buildList {
+                    add("${item.folders.size} folder(s)")
+                    if (tmdbCount > 0) add("TMDB")
+                    if (traktCount > 0) add("Trakt")
+                }.joinToString(" • ")
+                addSettingRow(
+                    col,
+                    item.title,
+                    "$srcSummary$pinTag",
+                    { if (enabledMap[item.id] == true) "Visible" else "Hidden" }
+                ) { _, refresh ->
+                    val nextEnabled = !(enabledMap[item.id] == true)
+                    enabledMap[item.id] = nextEnabled
+                    TankStorage.toggleCollectionEnabled(this, item.id)
+                    refresh()
+                }
+            }
         }
 
-        addCategoryHeader(col, "YOUR COLLECTIONS (${collections.size})")
-        collections.forEach { item ->
-            val pinTag = if (item.pinned) " • Pinned" else ""
-            addSettingRow(
-                col,
-                item.title,
-                "${item.folders.size} folder(s)$pinTag",
-                { if (TankStorage.getCollections(this).firstOrNull { it.id == item.id }?.enabled == true) "Visible" else "Hidden" }
-            ) { _, refresh ->
-                TankStorage.toggleCollectionEnabled(this, item.id)
-                refresh()
+        if (restoreScrollY > 0 || restoreFocusKey != null) {
+            scroll.post {
+                scroll.scrollTo(0, restoreScrollY)
+                restoreFocusKey?.let { focusTargets[it]?.requestFocus() }
             }
+        } else {
+            syncRow.post { syncRow.requestFocus() }
         }
     }
 
@@ -3064,6 +3154,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun renderSettingsAccountsAndAddons(restoreScrollY: Int = 0, restoreFocusKey: String? = null) {
         val (scroll, col) = createSettingsPageContainer(SettingsPage.ACCOUNTS)
+        val focusTargets = HashMap<String, View>()
 
         // Two Clearly Distinguished Cards: Blue = Nuvio Cloud (nuvio.tv) | Green = Local Phone Dashboard (LAN)
         val dualCardsRow = LinearLayout(this).apply {
@@ -3107,7 +3198,7 @@ class MainActivity : AppCompatActivity() {
 
         val cloudBtnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         if (account == null) {
-            cloudBtnRow.addView(Button(this).apply {
+            val qrBtn = Button(this).apply {
                 text = "1-Tap nuvio.tv QR Sign-In"
                 isAllCaps = false
                 setTextColor(Color.WHITE)
@@ -3117,9 +3208,11 @@ class MainActivity : AppCompatActivity() {
                 val v = UiHelpers.dp(context, 8)
                 setPadding(h, v, h, v)
                 setOnClickListener { showNuvioQrLoginDialog(this) }
-            })
+            }
+            focusTargets["cloud_qr"] = qrBtn
+            cloudBtnRow.addView(qrBtn)
         } else {
-            cloudBtnRow.addView(Button(this).apply {
+            val syncBtn = Button(this).apply {
                 text = "Sync Now"
                 isAllCaps = false
                 setTextColor(Color.WHITE)
@@ -3132,18 +3225,21 @@ class MainActivity : AppCompatActivity() {
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply { rightMargin = UiHelpers.dp(context, 6) }
                 setOnClickListener {
+                    val sy = scroll.scrollY
                     UiHelpers.showQuickToast(this@MainActivity, "Syncing Nuvio Cloud...")
                     scope.launch {
-                        val res = NuvioCloudSync.syncAll(this@MainActivity)
+                        val res = NuvioCloudSync.syncAll(this@MainActivity, forceCollectionsProbe = true)
                         NuvioCloudSync.hydrateMissingProgressMeta(this@MainActivity)
                         cachedHomeCatalogRows = emptyList()
                         UiHelpers.showQuickToast(this@MainActivity, res.summary, long = true)
-                        renderSettingsAccountsAndAddons()
+                        renderSettingsAccountsAndAddons(restoreScrollY = sy, restoreFocusKey = "cloud_sync")
                     }
                 }
-            })
+            }
+            focusTargets["cloud_sync"] = syncBtn
+            cloudBtnRow.addView(syncBtn)
             if (account.profiles.size > 1) {
-                cloudBtnRow.addView(Button(this).apply {
+                val profBtn = Button(this).apply {
                     text = "Profile"
                     isAllCaps = false
                     setTextColor(ThemeColors.TEXT_PRIMARY)
@@ -3156,6 +3252,7 @@ class MainActivity : AppCompatActivity() {
                         ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
                     ).apply { rightMargin = UiHelpers.dp(context, 6) }
                     setOnClickListener {
+                        val sy = scroll.scrollY
                         val curIdx = account.profiles.indexOfFirst { it.profileIndex == account.activeProfileIndex }.coerceAtLeast(0)
                         UiHelpers.showTvPickerDialog(
                             this@MainActivity,
@@ -3169,17 +3266,19 @@ class MainActivity : AppCompatActivity() {
                             updateClockAndProfile()
                             UiHelpers.showQuickToast(this@MainActivity, "Syncing ${prof.name}...")
                             scope.launch {
-                                val res = NuvioCloudSync.syncAll(this@MainActivity)
+                                val res = NuvioCloudSync.syncAll(this@MainActivity, forceCollectionsProbe = true)
                                 NuvioCloudSync.hydrateMissingProgressMeta(this@MainActivity)
                                 cachedHomeCatalogRows = emptyList()
                                 UiHelpers.showQuickToast(this@MainActivity, res.summary, long = true)
-                                renderSettingsAccountsAndAddons()
+                                renderSettingsAccountsAndAddons(restoreScrollY = sy, restoreFocusKey = "cloud_profile")
                             }
                         }
                     }
-                })
+                }
+                focusTargets["cloud_profile"] = profBtn
+                cloudBtnRow.addView(profBtn)
             }
-            cloudBtnRow.addView(Button(this).apply {
+            val signOutBtn = Button(this).apply {
                 text = "Sign Out"
                 isAllCaps = false
                 setTextColor(Color.WHITE)
@@ -3189,12 +3288,15 @@ class MainActivity : AppCompatActivity() {
                 val v = UiHelpers.dp(context, 7)
                 setPadding(h, v, h, v)
                 setOnClickListener {
+                    val sy = scroll.scrollY
                     TankStorage.saveAccountSession(this@MainActivity, null)
                     updateClockAndProfile()
                     UiHelpers.showQuickToast(this@MainActivity, "Signed out of Nuvio")
-                    renderSettingsAccountsAndAddons()
+                    renderSettingsAccountsAndAddons(restoreScrollY = sy, restoreFocusKey = "cloud_qr")
                 }
-            })
+            }
+            focusTargets["cloud_signout"] = signOutBtn
+            cloudBtnRow.addView(signOutBtn)
         }
         cloudCard.addView(cloudBtnRow)
 
@@ -3224,17 +3326,30 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, UiHelpers.dp(context, 7), 0, UiHelpers.dp(context, 3))
         })
         lanInfo.addView(TextView(this).apply {
-            text = "TV Remote (/remote), IPTV M3U/EPG, Collections file import, Subtitle fonts & File Backup/Restore.\n$serverStatus"
+            text = "TV Remote (/remote), IPTV M3U/EPG, Collections file import & TMDB/Trakt keys, Subtitle fonts & File Backup/Restore.\n$serverStatus"
             setTextColor(ThemeColors.TEXT_SECONDARY)
             textSize = 10.5f
         })
         lanCard.addView(lanInfo)
-        lanCard.addView(ImageView(this).apply {
+        val lanQrIv = ImageView(this).apply {
             val sz = UiHelpers.dp(context, 112)
             layoutParams = LinearLayout.LayoutParams(sz, sz)
             setBackgroundColor(Color.WHITE)
-            setImageBitmap(UiHelpers.generateQrBitmap(lanUrl, 280))
-        })
+        }
+        val existingQr = cachedLanQrBitmap
+        if (cachedLanQrUrl == lanUrl && existingQr != null && !existingQr.isRecycled) {
+            lanQrIv.setImageBitmap(existingQr)
+        } else {
+            scope.launch(Dispatchers.Default) {
+                val bmp = UiHelpers.generateQrBitmap(lanUrl, 280)
+                withContext(Dispatchers.Main) {
+                    cachedLanQrUrl = lanUrl
+                    cachedLanQrBitmap = bmp
+                    lanQrIv.setImageBitmap(bmp)
+                }
+            }
+        }
+        lanCard.addView(lanQrIv)
 
         dualCardsRow.addView(cloudCard)
         dualCardsRow.addView(lanCard)
@@ -3282,7 +3397,6 @@ class MainActivity : AppCompatActivity() {
         })
         col.addView(addonHeader)
 
-        val focusTargets = HashMap<String, View>()
         addons.forEachIndexed { idx, addon ->
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -3405,18 +3519,23 @@ class MainActivity : AppCompatActivity() {
                 scroll.scrollTo(0, restoreScrollY)
                 restoreFocusKey?.let { focusTargets[it]?.requestFocus() }
             }
+        } else {
+            val defaultFocus = focusTargets["cloud_sync"] ?: focusTargets["cloud_qr"]
+            defaultFocus?.post { defaultFocus.requestFocus() }
         }
     }
 
-    private fun renderSettingsSystem() {
-        val (_, col) = createSettingsPageContainer(SettingsPage.SYSTEM)
+    private fun renderSettingsSystem(restoreScrollY: Int = 0, restoreFocusKey: String? = null) {
+        val (scroll, col) = createSettingsPageContainer(SettingsPage.SYSTEM)
+        val focusTargets = HashMap<String, View>()
 
-        addSettingRow(
+        val accentRow = addSettingRow(
             col,
             "Accent Color",
             "Customize focus rings, progress bars & active highlights across the app",
             { ThemeColors.accentLabel(TankStorage.getSettings(this).accentColor) }
         ) { row, _ ->
+            val sy = scroll.scrollY
             val cur = TankStorage.getSettings(this).accentColor
             val curIdx = ThemeColors.ACCENT_PRESETS.indexOfFirst { it.first == cur }.coerceAtLeast(0)
             UiHelpers.showTvPickerDialog(
@@ -3430,9 +3549,10 @@ class MainActivity : AppCompatActivity() {
                 TankStorage.updateSettings(this) { it.copy(accentColor = chosen) }
                 ThemeColors.applyAccent(chosen)
                 updateRailStyles()
-                renderSettingsRouter()
+                renderSettingsSystem(restoreScrollY = sy, restoreFocusKey = "sys_accent")
             }
         }
+        focusTargets["sys_accent"] = accentRow
 
         val dohOptions = listOf(
             "system" to "System DNS",
@@ -3494,11 +3614,20 @@ class MainActivity : AppCompatActivity() {
         val totalMb = mi.totalMem / (1024 * 1024)
 
         col.addView(TextView(this).apply {
-            text = "Device: ${Build.MODEL} • Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) • RAM: ${availMb}MB free / ${totalMb}MB total • Nuvio Tank v0.8.0"
+            text = "Device: ${Build.MODEL} • Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) • RAM: ${availMb}MB free / ${totalMb}MB total • Nuvio Tank v0.8.1"
             setTextColor(ThemeColors.TEXT_SECONDARY)
             textSize = 11f
             setPadding(UiHelpers.dp(context, 4), UiHelpers.dp(context, 14), 0, 0)
         })
+
+        if (restoreScrollY > 0 || restoreFocusKey != null) {
+            scroll.post {
+                scroll.scrollTo(0, restoreScrollY)
+                restoreFocusKey?.let { focusTargets[it]?.requestFocus() }
+            }
+        } else {
+            accentRow.post { accentRow.requestFocus() }
+        }
     }
 
     // =========================================================================
@@ -3564,7 +3693,7 @@ class MainActivity : AppCompatActivity() {
                             cachedHomeCatalogRows = emptyList()
                             UiHelpers.showQuickToast(this@MainActivity, "Updated from phone")
                             if (activeSection == Section.HOME && activeCollectionFolder == null) {
-                                refreshHomeRowsInPlace()
+                                renderHome()
                             } else if (activeSection == Section.SETTINGS || activeSection == Section.LIVE_TV) {
                                 renderCurrentSection()
                             }
@@ -3954,8 +4083,46 @@ class MainActivity : AppCompatActivity() {
         }
 
         private var rows: List<HomeRow> = emptyList()
+        private val mediaCardPool = RecyclerView.RecycledViewPool().apply { setMaxRecycledViews(0, 18) }
+        private val folderCardPool = RecyclerView.RecycledViewPool().apply { setMaxRecycledViews(0, 14) }
+
+        private fun rowKey(row: HomeRow): String = when (row) {
+            is HomeRow.MediaRow -> "M:${row.title}"
+            is HomeRow.CollectionRow -> "C:${row.collection.id}"
+        }
 
         fun submit(newRows: List<HomeRow>) {
+            val oldRows = rows
+            if (oldRows.isNotEmpty() && newRows.size > oldRows.size) {
+                var prefixSame = true
+                for (i in oldRows.indices) {
+                    if (rowKey(oldRows[i]) != rowKey(newRows[i]) || oldRows[i] != newRows[i]) {
+                        prefixSame = false
+                        break
+                    }
+                }
+                if (prefixSame) {
+                    rows = newRows
+                    notifyItemRangeInserted(oldRows.size, newRows.size - oldRows.size)
+                    return
+                }
+            }
+            if (oldRows.size == newRows.size && oldRows.isNotEmpty()) {
+                var keysMatch = true
+                for (i in oldRows.indices) {
+                    if (rowKey(oldRows[i]) != rowKey(newRows[i])) {
+                        keysMatch = false
+                        break
+                    }
+                }
+                if (keysMatch) {
+                    rows = newRows
+                    for (i in oldRows.indices) {
+                        if (oldRows[i] != newRows[i]) notifyItemChanged(i)
+                    }
+                    return
+                }
+            }
             rows = newRows
             notifyDataSetChanged()
         }
@@ -3993,9 +4160,10 @@ class MainActivity : AppCompatActivity() {
             val rv = TvSafeRecyclerView(ctx).apply {
                 layoutManager = LinearLayoutManager(ctx, LinearLayoutManager.HORIZONTAL, false)
                 adapter = cardAdapter ?: folderAdapter
+                setRecycledViewPool(if (viewType == TYPE_MEDIA) mediaCardPool else folderCardPool)
                 isSidebarView = isSidebarCheck
                 isNestedScrollingEnabled = false
-                setItemViewCacheSize(8)
+                setItemViewCacheSize(3)
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
@@ -4039,6 +4207,7 @@ class MainActivity : AppCompatActivity() {
         class VH(
             val card: FrameLayout,
             val coverIv: ImageView,
+            val scrim: LinearLayout,
             val titleTv: TextView,
             val subTv: TextView
         ) : RecyclerView.ViewHolder(card)
@@ -4093,13 +4262,16 @@ class MainActivity : AppCompatActivity() {
 
             card.addView(coverIv)
             card.addView(scrim)
-            return VH(card, coverIv, titleTv, subTv)
+            return VH(card, coverIv, scrim, titleTv, subTv)
         }
 
         override fun getItemCount(): Int = folders.size
 
         override fun onBindViewHolder(holder: VH, position: Int) {
             val f = folders[position]
+            val cleanArt = f.hideTitle && !f.coverImageUrl.isNullOrBlank()
+            holder.coverIv.alpha = if (cleanArt) 1.0f else 0.72f
+            holder.scrim.visibility = if (cleanArt) View.GONE else View.VISIBLE
             holder.titleTv.text = f.title
             holder.subTv.text = f.subtitle.ifBlank { "${f.sources.size} source(s)" }
             if (!f.coverImageUrl.isNullOrBlank()) {
@@ -4357,7 +4529,11 @@ class MainActivity : AppCompatActivity() {
             val item = items[position]
             holder.title.text = item.name
             holder.meta.text = listOf(
-                if (item.type == "series") "Series" else "Movie",
+                when {
+                    item.type.equals("anime", ignoreCase = true) -> "Anime"
+                    item.type.equals("series", ignoreCase = true) -> "Series"
+                    else -> "Movie"
+                },
                 item.releaseInfo
             ).filter { it.isNotBlank() }.joinToString("  •  ")
             holder.img.load(item.poster) {
@@ -4379,8 +4555,40 @@ class MainActivity : AppCompatActivity() {
     ) : RecyclerView.Adapter<CalendarSectionsAdapter.SecVH>() {
 
         private var sections: List<CalendarSection> = emptyList()
+        private val calendarCardPool = RecyclerView.RecycledViewPool().apply { setMaxRecycledViews(0, 14) }
 
         fun submit(newSections: List<CalendarSection>) {
+            val old = sections
+            if (old.isNotEmpty() && newSections.size > old.size) {
+                var prefixSame = true
+                for (i in old.indices) {
+                    if (old[i] != newSections[i]) {
+                        prefixSame = false
+                        break
+                    }
+                }
+                if (prefixSame) {
+                    sections = newSections
+                    notifyItemRangeInserted(old.size, newSections.size - old.size)
+                    return
+                }
+            }
+            if (old.size == newSections.size && old.isNotEmpty()) {
+                var titlesMatch = true
+                for (i in old.indices) {
+                    if (old[i].title != newSections[i].title) {
+                        titlesMatch = false
+                        break
+                    }
+                }
+                if (titlesMatch) {
+                    sections = newSections
+                    for (i in old.indices) {
+                        if (old[i] != newSections[i]) notifyItemChanged(i)
+                    }
+                    return
+                }
+            }
             sections = newSections
             notifyDataSetChanged()
         }
@@ -4410,9 +4618,10 @@ class MainActivity : AppCompatActivity() {
             val rv = TvSafeRecyclerView(ctx).apply {
                 layoutManager = LinearLayoutManager(ctx, LinearLayoutManager.HORIZONTAL, false)
                 adapter = cardAdapter
+                setRecycledViewPool(calendarCardPool)
                 isSidebarView = isSidebarCheck
                 isNestedScrollingEnabled = false
-                setItemViewCacheSize(8)
+                setItemViewCacheSize(3)
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
                 )
@@ -4479,6 +4688,7 @@ class MainActivity : AppCompatActivity() {
             val badge = TextView(ctx).apply {
                 textSize = 9.5f
                 typeface = Typeface.DEFAULT_BOLD
+                background = UiHelpers.roundedBg(ctx, Color.parseColor("#CC262B3E"), radiusDp = 4)
                 val h = UiHelpers.dp(ctx, 6)
                 val v = UiHelpers.dp(ctx, 2)
                 setPadding(h, v, h, v)
@@ -4536,13 +4746,10 @@ class MainActivity : AppCompatActivity() {
 
         override fun onBindViewHolder(holder: CardVH, position: Int) {
             val e = items[position]
-            val ctx = holder.card.context
             holder.badge.text = e.badgeText
             holder.badge.setTextColor(if (e.isUpcoming) ThemeColors.BADGE_GOOD_TEXT else ThemeColors.TEXT_PRIMARY)
-            holder.badge.background = UiHelpers.roundedBg(
-                ctx,
-                if (e.isUpcoming) ThemeColors.BADGE_GOOD else Color.parseColor("#CC262B3E"),
-                radiusDp = 4
+            (holder.badge.background as? GradientDrawable)?.setColor(
+                if (e.isUpcoming) ThemeColors.BADGE_GOOD else Color.parseColor("#CC262B3E")
             )
             holder.epTag.text = "S${e.episode.season}E${e.episode.episode}"
             holder.showTitle.text = e.show.name
@@ -4788,10 +4995,8 @@ class MainActivity : AppCompatActivity() {
                 .filter { it.isNotBlank() }
                 .joinToString(" • ")
             holder.durBadge.text = if (item.isLive) "LIVE" else UiHelpers.formatDurationSec(item.durationSec)
-            holder.durBadge.background = UiHelpers.roundedBg(
-                holder.card.context,
-                if (item.isLive) ThemeColors.DANGER else Color.parseColor("#CC0B0C12"),
-                radiusDp = 4
+            (holder.durBadge.background as? GradientDrawable)?.setColor(
+                if (item.isLive) ThemeColors.DANGER else Color.parseColor("#CC0B0C12")
             )
             holder.thumb.load(item.thumbnailUrl) {
                 size(320, 180)
