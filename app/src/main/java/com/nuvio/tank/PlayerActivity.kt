@@ -2748,7 +2748,7 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
         showYouTubeLoadingSplash(video.title, video.thumbnailUrl)
         pendingYoutubeResolveJob?.cancel()
         pendingYoutubeResolveJob = scope.launch {
-            val resolved = YouTubeStreamPrefetcher.getOrResolve(this@PlayerActivity, video.videoId)
+            var resolved = YouTubeStreamPrefetcher.getOrResolve(this@PlayerActivity, video.videoId)
             if (resolved.streams.isEmpty()) {
                 // One automatic fresh native retry on transient extraction hiccups
                 resolved = YouTubeEngine.resolveVideo(this@PlayerActivity, video.videoId)
