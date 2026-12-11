@@ -32,6 +32,7 @@ object YouTubeAuthEngine {
     private const val DEVICE_CODE_URL = "https://oauth2.googleapis.com/device/code"
     private const val TOKEN_URL = "https://oauth2.googleapis.com/token"
     private const val BROWSE_URL = "https://www.youtube.com/youtubei/v1/browse"
+    private const val PLAYER_URL = "https://www.youtube.com/youtubei/v1/player"
     private const val YT_SCOPE = "https://www.googleapis.com/auth/youtube"
     private const val TV_CLIENT_VERSION = "7.20250601.16.00"
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
@@ -408,6 +409,309 @@ object YouTubeAuthEngine {
             2 -> parts[0] * 60L + parts[1]
             3 -> parts[0] * 3600L + parts[1] * 60L + parts[2]
             else -> 0L
+        }
+    }
+
+    private data class AuthClientSpec(
+        val name: String,
+        val version: String,
+        val headerId: String,
+        val ua: String,
+        val extraClientFields: Map<String, Any> = emptyMap()
+    )
+
+    private data class AuthFmt(
+        val url: String,
+        val mime: String,
+        val height: Int,
+        val fps: Int,
+        val bitrate: Int,
+        val lang: String,
+        val isAd: Boolean
+    )
+
+    /**
+     * Resolves playback streams using the signed-in Google OAuth Bearer token via InnerTube
+     * `/youtubei/v1/player` (TVHTML5 -> ANDROID_VR fallback) with `racyCheckOk` & `contentCheckOk`
+     * so age-restricted videos play natively inside Nuvio Tank without LOGIN_REQUIRED errors.
+     */
+    fun resolveAuthenticatedPlaybackSync(
+        context: Context,
+        videoId: String,
+        deArrowTitle: String? = null
+    ): YouTubeResolvedPlayback? {
+        val token = getValidAccessTokenSync(context) ?: return null
+        val settings = TankStorage.getSettings(context)
+        val watchUrl = "https://www.youtube.com/watch?v=$videoId"
+
+        val clients = listOf(
+            AuthClientSpec(
+                name = "TVHTML5",
+                version = TV_CLIENT_VERSION,
+                headerId = "7",
+                ua = "Mozilla/5.0 (SMART-TV; Linux; Tizen 5.0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/85.0.4183.93 TV Safari/537.36"
+            ),
+            AuthClientSpec(
+                name = "ANDROID_VR",
+                version = "1.60.19",
+                headerId = "28",
+                ua = "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+                extraClientFields = mapOf(
+                    "deviceMake" to "Oculus",
+                    "deviceModel" to "Quest 3",
+                    "osName" to "Android",
+                    "osVersion" to "12L",
+                    "androidSdkVersion" to 32
+                )
+            )
+        )
+
+        var lastErr: String? = null
+        for (client in clients) {
+            val clientObj = JSONObject()
+                .put("clientName", client.name)
+                .put("clientVersion", client.version)
+                .put("hl", "en")
+                .put("gl", "GB")
+            client.extraClientFields.forEach { (k, v) -> clientObj.put(k, v) }
+
+            val payload = JSONObject()
+                .put("context", JSONObject().put("client", clientObj))
+                .put("videoId", videoId)
+                .put("racyCheckOk", true)
+                .put("contentCheckOk", true)
+                .toString()
+                .toRequestBody(JSON_MEDIA)
+
+            val req = Request.Builder()
+                .url(PLAYER_URL)
+                .header("Authorization", "Bearer $token")
+                .header("X-YouTube-Client-Name", client.headerId)
+                .header("X-YouTube-Client-Version", client.version)
+                .header("Content-Type", "application/json")
+                .header("Origin", "https://www.youtube.com")
+                .header("User-Agent", client.ua)
+                .post(payload)
+                .build()
+
+            val parsed = runCatching {
+                NetworkClient.httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        lastErr = "YouTube auth player HTTP ${resp.code}"
+                        return@use null
+                    }
+                    val root = JSONObject(resp.body?.string().orEmpty())
+                    val playability = root.optJSONObject("playabilityStatus")
+                    val status = playability?.optString("status", "").orEmpty()
+                    if (!status.equals("OK", true)) {
+                        lastErr = playability?.optString("reason", status).orEmpty().ifBlank { status }
+                        return@use null
+                    }
+
+                    val details = root.optJSONObject("videoDetails")
+                    val title = deArrowTitle?.takeIf { it.isNotBlank() }
+                        ?: details?.optString("title", "").orEmpty().ifBlank { "YouTube Video" }
+                    val channelName = details?.optString("author", "").orEmpty()
+                    val durationSec = details?.optString("lengthSeconds", "0")?.toLongOrNull() ?: 0L
+                    val isLive = details?.optBoolean("isLiveContent", false) == true && durationSec == 0L
+                    val thumb = extractBestThumb(details?.optJSONObject("thumbnail"))
+                        ?: "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
+
+                    val streamingData = root.optJSONObject("streamingData") ?: return@use null
+                    val hlsUrl = streamingData.optString("hlsManifestUrl", "").takeIf { it.startsWith("http") }
+                    val resultStreams = mutableListOf<StreamItem>()
+                    val hdrs = mapOf("User-Agent" to client.ua)
+
+                    if (isLive && hlsUrl != null) {
+                        resultStreams.add(
+                            StreamItem(
+                                addonName = "YouTube",
+                                title = "LIVE HLS • $title",
+                                url = hlsUrl,
+                                externalUrl = watchUrl,
+                                headers = hdrs,
+                                resolution = "LIVE",
+                                codec = "HLS",
+                                tankFriendly = true,
+                                isYouTube = true,
+                                ytId = videoId
+                            )
+                        )
+                    }
+
+                    // Parse adaptiveFormats (direct URLs only)
+                    val adaptiveArr = streamingData.optJSONArray("adaptiveFormats")
+                    val videoFmts = mutableListOf<AuthFmt>()
+                    val audioFmts = mutableListOf<AuthFmt>()
+                    if (adaptiveArr != null) {
+                        for (i in 0 until adaptiveArr.length()) {
+                            val f = adaptiveArr.optJSONObject(i) ?: continue
+                            val u = f.optString("url", "").takeIf { it.startsWith("http") } ?: continue
+                            val mime = f.optString("mimeType", "")
+                            val height = f.optInt("height", 0)
+                            val fps = f.optInt("fps", 30)
+                            val bitrate = f.optInt("averageBitrate", f.optInt("bitrate", 0))
+                            val trackObj = f.optJSONObject("audioTrack")
+                            val trackName = trackObj?.optString("displayName", "").orEmpty().lowercase()
+                            val trackId = trackObj?.optString("id", "").orEmpty().lowercase()
+                            val lang = trackId.substringBefore(".").substringBefore("-").substringBefore("_")
+                            val isAd = trackName.contains("descriptive") || trackName.contains("audio description")
+                            val fmt = AuthFmt(u, mime, height, fps, bitrate, lang, isAd)
+                            when {
+                                mime.startsWith("video/", true) && height in 360..1080 &&
+                                    (mime.contains("avc", true) || mime.contains("mp4", true)) -> videoFmts.add(fmt)
+                                mime.startsWith("audio/", true) -> audioFmts.add(fmt)
+                            }
+                        }
+                    }
+
+                    val prefLang = settings.preferredAudioLang.lowercase()
+                    val bestAudio = audioFmts.maxByOrNull { a ->
+                        var sc = a.bitrate / 16000
+                        if (settings.skipAudioDescription && a.isAd) sc -= 500
+                        if (prefLang != "auto" && a.lang == prefLang) sc += 80
+                        if (a.mime.contains("mp4a", true) || a.mime.contains("audio/mp4", true)) sc += 30
+                        sc
+                    }
+
+                    if (bestAudio != null && videoFmts.isNotEmpty()) {
+                        videoFmts
+                            .sortedWith(
+                                compareByDescending<AuthFmt> { it.mime.contains("avc", true) }
+                                    .thenBy { v ->
+                                        when {
+                                            v.height >= 1000 && v.fps <= 30 -> 0
+                                            v.height in 700..999 && v.fps <= 30 -> 1
+                                            v.height in 700..999 -> 2
+                                            v.height >= 1000 -> 3
+                                            else -> 4
+                                        }
+                                    }.thenByDescending { it.height }
+                            )
+                            .distinctBy { "${it.height}_${if (it.fps > 30) 60 else 30}" }
+                            .forEach { v ->
+                                val res = "${v.height}p"
+                                val fpsTag = if (v.fps > 30) "${v.fps}fps" else ""
+                                resultStreams.add(
+                                    StreamItem(
+                                        addonName = "YouTube",
+                                        title = "$res $fpsTag H.264 + AAC • $title".replace("  ", " ").trim(),
+                                        url = v.url,
+                                        externalUrl = watchUrl,
+                                        headers = hdrs,
+                                        resolution = res,
+                                        codec = "H.264",
+                                        audio = "AAC",
+                                        tankFriendly = true,
+                                        audioUrl = bestAudio.url,
+                                        isYouTube = true,
+                                        ytId = videoId
+                                    )
+                                )
+                            }
+                    }
+
+                    // Muxed progressive MP4 fallback
+                    val muxedArr = streamingData.optJSONArray("formats")
+                    if (muxedArr != null) {
+                        val muxed = mutableListOf<Pair<Int, String>>()
+                        for (i in 0 until muxedArr.length()) {
+                            val f = muxedArr.optJSONObject(i) ?: continue
+                            val u = f.optString("url", "").takeIf { it.startsWith("http") } ?: continue
+                            val h = f.optInt("height", 0)
+                            if (h in 240..1080) muxed.add(h to u)
+                        }
+                        muxed.sortedByDescending { it.first }.forEach { (h, u) ->
+                            resultStreams.add(
+                                StreamItem(
+                                    addonName = "YouTube",
+                                    title = "${h}p Muxed MP4 • $title",
+                                    url = u,
+                                    externalUrl = watchUrl,
+                                    headers = hdrs,
+                                    resolution = "${h}p",
+                                    codec = "H.264",
+                                    audio = "AAC",
+                                    tankFriendly = true,
+                                    isYouTube = true,
+                                    ytId = videoId
+                                )
+                            )
+                        }
+                    }
+
+                    if (resultStreams.isEmpty() && hlsUrl != null) {
+                        resultStreams.add(
+                            StreamItem(
+                                addonName = "YouTube",
+                                title = "HLS Stream • $title",
+                                url = hlsUrl,
+                                externalUrl = watchUrl,
+                                headers = hdrs,
+                                resolution = "AUTO",
+                                codec = "HLS",
+                                tankFriendly = true,
+                                isYouTube = true,
+                                ytId = videoId
+                            )
+                        )
+                    }
+
+                    if (resultStreams.isEmpty()) return@use null
+
+                    // Captions normalized to fmt=vtt
+                    val subs = mutableListOf<ExternalSubtitle>()
+                    val capTracks = root.optJSONObject("captions")
+                        ?.optJSONObject("playerCaptionsTracklistRenderer")
+                        ?.optJSONArray("captionTracks")
+                    if (capTracks != null) {
+                        for (i in 0 until capTracks.length().coerceAtMost(14)) {
+                            val ct = capTracks.optJSONObject(i) ?: continue
+                            val baseCapUrl = ct.optString("baseUrl", "").takeIf { it.startsWith("http") } ?: continue
+                            val langCode = ct.optString("languageCode", "EN").uppercase()
+                            val isAuto = ct.optString("kind", "").equals("asr", true)
+                            val vttUrl = if (baseCapUrl.contains("fmt=vtt", true)) baseCapUrl
+                            else if (Regex("([?&])fmt=[^&]+", RegexOption.IGNORE_CASE).containsMatchIn(baseCapUrl))
+                                baseCapUrl.replace(Regex("([?&])fmt=[^&]+", RegexOption.IGNORE_CASE), "$1fmt=vtt")
+                            else "${baseCapUrl}${if (baseCapUrl.contains("?")) "&" else "?"}fmt=vtt"
+                            subs.add(
+                                ExternalSubtitle(
+                                    id = "yt_auth_sub_$i",
+                                    lang = langCode,
+                                    url = vttUrl,
+                                    addonName = if (isAuto) "YouTube (Auto)" else "YouTube"
+                                )
+                            )
+                        }
+                    }
+
+                    YouTubeResolvedPlayback(
+                        title = title,
+                        videoId = videoId,
+                        channelName = channelName,
+                        thumbnailUrl = thumb,
+                        durationSec = durationSec,
+                        streams = resultStreams,
+                        subtitles = subs,
+                        relatedVideos = emptyList(),
+                        isLive = isLive,
+                        error = null
+                    )
+                }
+            }.getOrNull()
+
+            if (parsed != null && parsed.streams.isNotEmpty()) return parsed
+        }
+
+        return lastErr?.let {
+            YouTubeResolvedPlayback(
+                title = deArrowTitle ?: "YouTube Video",
+                videoId = videoId,
+                streams = emptyList(),
+                subtitles = emptyList(),
+                isLive = false,
+                error = it
+            )
         }
     }
 }

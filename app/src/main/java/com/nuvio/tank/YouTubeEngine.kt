@@ -144,7 +144,7 @@ object YouTubeEngine {
         val vid = extractVideoId(videoIdOrUrl)
         val watchUrl = "https://www.youtube.com/watch?v=$vid"
 
-        runCatching {
+        val primary = runCatching {
             ensureInit()
             val settings = TankStorage.getSettings(context)
             val (info, deArrowTitle) = coroutineScope {
@@ -335,6 +335,20 @@ object YouTubeEngine {
                 error = e.message ?: e.javaClass.simpleName
             )
         }
+
+        if (primary.streams.isNotEmpty()) return@withContext primary
+
+        // Signed-in fallback for age-restricted ("LOGIN_REQUIRED") or transiently gated videos
+        if (TankStorage.getYouTubeAuthSession(context) != null) {
+            val deArrow = if (TankStorage.getSettings(context).enableDeArrow) {
+                runCatching { IntroSkipEngine.fetchDeArrowTitle(vid) }.getOrNull()
+            } else null
+            val authed = YouTubeAuthEngine.resolveAuthenticatedPlaybackSync(context, vid, deArrow)
+            if (authed != null && authed.streams.isNotEmpty()) {
+                return@withContext authed
+            }
+        }
+        primary
     }
 
     private fun pickBestAudio(

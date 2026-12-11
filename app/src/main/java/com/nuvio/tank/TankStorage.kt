@@ -158,6 +158,11 @@ data class YouTubeAuthSession(
     val accountLabel: String = "Signed In"
 )
 
+data class CustomLiveGroup(
+    val name: String,
+    val channelKeys: List<String> = emptyList()
+)
+
 data class TankSettings(
     val useExternalPlayer: Boolean = false,
     val hardwareAwareSort: Boolean = true,
@@ -198,6 +203,7 @@ data class TankSettings(
     val showLiveTvTab: Boolean = true,
     val hide4kLiveChannels: Boolean = false,
     val hiddenLiveQualityTags: Set<String> = emptySet(),
+    val liveSortMode: String = "default",
     val showStreamInfoOnStart: Boolean = true
 )
 
@@ -218,6 +224,8 @@ object TankStorage {
     private const val KEY_LIVE_RECENTS = "iptv_recent_keys"
     private const val KEY_LIVE_HIDDEN_GROUPS = "iptv_hidden_groups_v1"
     private const val KEY_LIVE_HIDDEN_CHANNELS = "iptv_hidden_channels_v1"
+    private const val KEY_LIVE_CUSTOM_GROUPS = "iptv_custom_groups_v1"
+    private const val HOME_CACHE_FILE = "home_rows_cache_v1.json"
     private const val KEY_YT_HISTORY = "youtube_history_json"
     private const val KEY_YT_OAUTH_CREDS = "youtube_oauth_creds_json"
     private const val KEY_YT_AUTH_SESSION = "youtube_auth_session_json"
@@ -259,6 +267,9 @@ object TankStorage {
     @Volatile
     private var cachedHiddenLiveChannels: Set<String>? = null
 
+    @Volatile
+    private var cachedCustomLiveGroups: List<CustomLiveGroup>? = null
+
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
@@ -276,6 +287,7 @@ object TankStorage {
             cachedLiveFavorites = null
             cachedHiddenLiveGroups = null
             cachedHiddenLiveChannels = null
+            cachedCustomLiveGroups = null
         }
     }
 
@@ -1232,6 +1244,151 @@ object TankStorage {
         prefs(context).edit().putString(KEY_LIVE_RECENTS, arr.toString()).apply()
     }
 
+    // --- Custom Live TV Groups & Stale-While-Revalidate Home Cache ---
+
+    fun getCustomLiveGroups(context: Context): List<CustomLiveGroup> {
+        cachedCustomLiveGroups?.let { return it }
+        synchronized(storageLock) {
+            cachedCustomLiveGroups?.let { return it }
+            val raw = prefs(context).getString(KEY_LIVE_CUSTOM_GROUPS, null)
+            val list = parseCustomLiveGroupsJson(raw)
+            cachedCustomLiveGroups = list
+            return list
+        }
+    }
+
+    private fun parseCustomLiveGroupsJson(raw: String?): List<CustomLiveGroup> {
+        if (raw.isNullOrBlank()) return emptyList()
+        val out = mutableListOf<CustomLiveGroup>()
+        runCatching {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val name = o.optString("name", "").trim()
+                if (name.isBlank()) continue
+                val keys = mutableListOf<String>()
+                val kArr = o.optJSONArray("keys")
+                if (kArr != null) {
+                    for (j in 0 until kArr.length()) {
+                        kArr.optString(j).takeIf { it.isNotBlank() }?.let { keys.add(it) }
+                    }
+                }
+                out.add(CustomLiveGroup(name, keys.distinct()))
+            }
+        }
+        return out
+    }
+
+    private fun serializeCustomLiveGroups(groups: List<CustomLiveGroup>): JSONArray {
+        val arr = JSONArray()
+        groups.forEach { g ->
+            val kArr = JSONArray().apply { g.channelKeys.forEach { put(it) } }
+            arr.put(JSONObject().put("name", g.name).put("keys", kArr))
+        }
+        return arr
+    }
+
+    fun saveCustomLiveGroups(context: Context, groups: List<CustomLiveGroup>) {
+        val clean = groups
+            .map { it.copy(name = it.name.trim(), channelKeys = it.channelKeys.distinct()) }
+            .filter { it.name.isNotBlank() }
+        synchronized(storageLock) {
+            cachedCustomLiveGroups = clean
+            prefs(context).edit()
+                .putString(KEY_LIVE_CUSTOM_GROUPS, serializeCustomLiveGroups(clean).toString())
+                .apply()
+        }
+    }
+
+    fun createCustomLiveGroup(context: Context, name: String): Boolean {
+        val clean = name.trim()
+        if (clean.isBlank()) return false
+        synchronized(storageLock) {
+            val cur = getCustomLiveGroups(context)
+            if (cur.any { it.name.equals(clean, ignoreCase = true) }) return false
+            saveCustomLiveGroups(context, cur + CustomLiveGroup(clean, emptyList()))
+            return true
+        }
+    }
+
+    fun renameCustomLiveGroup(context: Context, oldName: String, newName: String): Boolean {
+        val cleanNew = newName.trim()
+        if (cleanNew.isBlank()) return false
+        synchronized(storageLock) {
+            val cur = getCustomLiveGroups(context)
+            if (cur.any { it.name.equals(cleanNew, ignoreCase = true) && !it.name.equals(oldName, ignoreCase = true) }) {
+                return false
+            }
+            var found = false
+            val updated = cur.map { g ->
+                if (g.name.equals(oldName, ignoreCase = true)) {
+                    found = true
+                    g.copy(name = cleanNew)
+                } else g
+            }
+            if (found) saveCustomLiveGroups(context, updated)
+            return found
+        }
+    }
+
+    fun deleteCustomLiveGroup(context: Context, name: String): Boolean {
+        synchronized(storageLock) {
+            val cur = getCustomLiveGroups(context)
+            val next = cur.filterNot { it.name.equals(name.trim(), ignoreCase = true) }
+            if (next.size == cur.size) return false
+            saveCustomLiveGroups(context, next)
+            return true
+        }
+    }
+
+    fun setChannelCustomGroups(context: Context, channelKey: String, selectedGroupNames: Set<String>) {
+        if (channelKey.isBlank()) return
+        synchronized(storageLock) {
+            val cur = getCustomLiveGroups(context)
+            val updated = cur.map { g ->
+                val shouldContain = selectedGroupNames.any { it.equals(g.name, ignoreCase = true) }
+                val nextKeys = if (shouldContain) {
+                    (g.channelKeys + channelKey).distinct()
+                } else {
+                    g.channelKeys.filterNot { it == channelKey }
+                }
+                g.copy(channelKeys = nextKeys)
+            }
+            saveCustomLiveGroups(context, updated)
+        }
+    }
+
+    fun setCustomGroupChannels(context: Context, groupName: String, channelKeys: List<String>) {
+        synchronized(storageLock) {
+            val cur = getCustomLiveGroups(context)
+            val updated = cur.map { g ->
+                if (g.name.equals(groupName.trim(), ignoreCase = true)) {
+                    g.copy(channelKeys = channelKeys.distinct())
+                } else g
+            }
+            saveCustomLiveGroups(context, updated)
+        }
+    }
+
+    fun saveHomeRowsCacheJson(context: Context, rawJson: String) {
+        runCatching {
+            val target = File(context.applicationContext.cacheDir, HOME_CACHE_FILE)
+            val tmp = File(target.parentFile, "$HOME_CACHE_FILE.tmp")
+            tmp.writeText(rawJson, Charsets.UTF_8)
+            if (!tmp.renameTo(target)) {
+                target.writeText(rawJson, Charsets.UTF_8)
+                tmp.delete()
+            }
+        }
+    }
+
+    fun loadHomeRowsCacheJson(context: Context): String? {
+        return runCatching {
+            val f = File(context.applicationContext.cacheDir, HOME_CACHE_FILE)
+            if (f.isFile && f.length() > 2L) f.readText(Charsets.UTF_8) else null
+        }.getOrNull()
+    }
+
     // --- Built-in YouTube Watch History & Auth ---
 
     fun getYouTubeHistory(context: Context): List<YouTubeVideoItem> {
@@ -1713,12 +1870,13 @@ object TankStorage {
                 subtitleEdgeStyle = p.getInt("set_sub_edge", 0),
                 subtitleBold = p.getBoolean("set_sub_bold", true),
                 subtitleBottomMarginLevel = legacyMarginLvl,
-                subtitleBottomPercent = p.getInt("set_sub_bottom_pct", defaultSubPct).coerceIn(2, 30),
+                subtitleBottomPercent = p.getInt("set_sub_bottom_pct", defaultSubPct).coerceIn(0, 30),
                 audioOffsetMs = p.getInt("set_audio_offset_ms", 0).coerceIn(-1000, 1000),
                 nightMode = p.getBoolean("set_night_mode", false),
                 aspectMode = p.getInt("set_aspect_mode", 0),
                 appVolumePercent = p.getInt("set_app_vol", 100).coerceIn(0, 200),
                 preferredAudioLang = p.getString("set_audio_lang", "en") ?: "en",
+                liveSortMode = p.getString("set_live_sort_mode", "default") ?: "default",
                 preferredAnimeAudioLang = p.getString("set_anime_audio_lang", "ja") ?: "ja",
                 skipAudioDescription = p.getBoolean("set_skip_ad", true),
                 preferredSubLang = p.getString("set_sub_lang", "en") ?: "en",
@@ -1764,13 +1922,14 @@ object TankStorage {
                 .putInt("set_sub_edge", next.subtitleEdgeStyle)
                 .putBoolean("set_sub_bold", next.subtitleBold)
                 .putInt("set_sub_margin", next.subtitleBottomMarginLevel.coerceIn(0, 2))
-                .putInt("set_sub_bottom_pct", next.subtitleBottomPercent.coerceIn(2, 30))
+                .putInt("set_sub_bottom_pct", next.subtitleBottomPercent.coerceIn(0, 30))
                 .putInt("set_audio_offset_ms", next.audioOffsetMs.coerceIn(-1000, 1000))
                 .putBoolean("set_night_mode", next.nightMode)
                 .putInt("set_aspect_mode", next.aspectMode)
                 .putInt("set_app_vol", next.appVolumePercent.coerceIn(0, 200))
                 .putString("set_audio_lang", next.preferredAudioLang)
                 .putString("set_anime_audio_lang", next.preferredAnimeAudioLang)
+                .putString("set_live_sort_mode", next.liveSortMode)
                 .putBoolean("set_skip_ad", next.skipAudioDescription)
                 .putString("set_sub_lang", next.preferredSubLang)
                 .putBoolean("set_prefer_ffmpeg", next.preferFfmpegAudio)
@@ -1808,7 +1967,7 @@ object TankStorage {
         val s = getSettings(context)
         val collectionsArr = serializeCollectionsCompact(getCollections(context))
         val root = JSONObject()
-            .put("version", 11)
+            .put("version", 12)
             .put("m3uUrl", getM3uUrl(context))
             .put("epgUrl", getEpgUrl(context))
             .put("tmdbApiKey", getTmdbApiKey(context))
@@ -1819,6 +1978,7 @@ object TankStorage {
             .put("liveFavorites", JSONArray(p.getString(KEY_LIVE_FAVS, "[]") ?: "[]"))
             .put("hiddenLiveGroups", JSONArray(encodeStringSet(getHiddenLiveGroups(context))))
             .put("hiddenLiveChannels", JSONArray(encodeStringSet(getHiddenLiveChannels(context))))
+            .put("customLiveGroups", serializeCustomLiveGroups(getCustomLiveGroups(context))) right after hiddenLiveChannels
 
         getXtreamConfig(context)?.let { x ->
             root.put(
@@ -1875,6 +2035,7 @@ object TankStorage {
                 .put("hide4kLiveChannels", s.hiddenLiveQualityTags.isNotEmpty())
                 .put("hiddenLiveQualityTags", hiddenQualArr)
                 .put("showStreamInfoOnStart", s.showStreamInfoOnStart)
+                .put("liveSortMode", s.liveSortMode)
         )
         val plain = root.toString(2)
         return if (pin.isNotBlank()) encryptWithPin(plain, pin) else plain
@@ -1908,6 +2069,7 @@ object TankStorage {
             root.optJSONArray("liveFavorites")?.let { p.putString(KEY_LIVE_FAVS, it.toString()) }
             root.optJSONArray("hiddenLiveGroups")?.let { p.putString(KEY_LIVE_HIDDEN_GROUPS, it.toString()) }
             root.optJSONArray("hiddenLiveChannels")?.let { p.putString(KEY_LIVE_HIDDEN_CHANNELS, it.toString()) }
+            root.optJSONArray("customLiveGroups")?.let { p.putString(KEY_LIVE_CUSTOM_GROUPS, it.toString()) }
             p.apply()
 
             root.optJSONArray("collections")?.let { colsArr ->
@@ -1954,7 +2116,7 @@ object TankStorage {
                         subtitleEdgeStyle = s.optInt("subtitleEdgeStyle", cur.subtitleEdgeStyle),
                         subtitleBold = s.optBoolean("subtitleBold", cur.subtitleBold),
                         subtitleBottomMarginLevel = s.optInt("subtitleBottomMarginLevel", cur.subtitleBottomMarginLevel),
-                        subtitleBottomPercent = s.optInt("subtitleBottomPercent", cur.subtitleBottomPercent).coerceIn(2, 30),
+                        subtitleBottomPercent = s.optInt("subtitleBottomPercent", cur.subtitleBottomPercent).coerceIn(0, 30),
                         audioOffsetMs = s.optInt("audioOffsetMs", cur.audioOffsetMs).coerceIn(-1000, 1000),
                         nightMode = s.optBoolean("nightMode", cur.nightMode),
                         aspectMode = s.optInt("aspectMode", cur.aspectMode),
@@ -1985,7 +2147,8 @@ object TankStorage {
                         showLiveTvTab = s.optBoolean("showLiveTvTab", cur.showLiveTvTab),
                         hide4kLiveChannels = nextQualTags.isNotEmpty(),
                         hiddenLiveQualityTags = nextQualTags,
-                        showStreamInfoOnStart = s.optBoolean("showStreamInfoOnStart", cur.showStreamInfoOnStart)
+                        showStreamInfoOnStart = s.optBoolean("showStreamInfoOnStart", cur.showStreamInfoOnStart),
+                        liveSortMode = s.optString("liveSortMode", cur.liveSortMode)
                     )
                 }
                 ThemeColors.applyAccent(updated.accentColor)

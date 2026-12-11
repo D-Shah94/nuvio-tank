@@ -11,9 +11,9 @@ import androidx.recyclerview.widget.RecyclerView
 
 /**
  * TV-safe RecyclerView that:
- * - Prevents fast-hold D-pad scrolling from leaking focus into the left sidebar or outrunning layout
- * - Uses adapter-position top-edge detection (immune to 5dp item margins breaking `canScrollVertically(-1)`)
- * - Routes DPAD_UP from ANY column in Row 0 directly to an explicit `topFocusTarget` header control
+ * - Prevents fast-hold D-pad scrolling from leaking focus into the left sidebar or top header
+ * - Uses adapter-position edge detection without false positives when ViewHolders recycle
+ * - Stops fast-hold DPAD_UP cleanly at Row 0; a fresh tap of DPAD_UP routes to `topFocusTarget`
  * - Routes DPAD_LEFT from the true left edge cleanly to `onLeftEdgeTarget` (sidebar unlock)
  */
 class TvSafeRecyclerView @JvmOverloads constructor(
@@ -44,20 +44,25 @@ class TvSafeRecyclerView @JvmOverloads constructor(
     var keyRepeatThrottleMs: Long = 110L
 
     private var lastRepeatHandledAt = 0L
+    private var isRepeatingKey = false
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount > 0) {
-            when (event.keyCode) {
-                KeyEvent.KEYCODE_DPAD_UP,
-                KeyEvent.KEYCODE_DPAD_DOWN,
-                KeyEvent.KEYCODE_DPAD_LEFT,
-                KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                    val now = SystemClock.uptimeMillis()
-                    if (now - lastRepeatHandledAt < keyRepeatThrottleMs) {
-                        return true
-                    }
-                    lastRepeatHandledAt = now
+        val isDpad = event.keyCode == KeyEvent.KEYCODE_DPAD_UP ||
+            event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN ||
+            event.keyCode == KeyEvent.KEYCODE_DPAD_LEFT ||
+            event.keyCode == KeyEvent.KEYCODE_DPAD_RIGHT
+
+        if (isDpad && event.action == KeyEvent.ACTION_UP) {
+            isRepeatingKey = false
+        }
+        if (isDpad && event.action == KeyEvent.ACTION_DOWN) {
+            isRepeatingKey = event.repeatCount > 0
+            if (event.repeatCount > 0) {
+                val now = SystemClock.uptimeMillis()
+                if (now - lastRepeatHandledAt < keyRepeatThrottleMs) {
+                    return true
                 }
+                lastRepeatHandledAt = now
             }
         }
         return super.dispatchKeyEvent(event)
@@ -70,9 +75,9 @@ class TvSafeRecyclerView @JvmOverloads constructor(
             lm !is GridLayoutManager &&
             lm.orientation == HORIZONTAL
 
-        // Explicit top-edge escape for vertical lists/grids (immune to item top margins & right-aligned headers)
+        // Explicit top-edge escape for vertical lists/grids (only on fresh UP press, never mid-hold)
         if (direction == View.FOCUS_UP && !isHorizontalRow && isAtTopEdge(focused)) {
-            if (!allowFocusOutTop) return focused
+            if (!allowFocusOutTop || isRepeatingKey) return focused
             val explicitTop = topFocusTarget?.invoke()?.takeIf { it.isShown && it.isFocusable }
             if (explicitTop != null) return explicitTop
         }
@@ -99,7 +104,7 @@ class TvSafeRecyclerView @JvmOverloads constructor(
                 if (!isHorizontalRow) {
                     if (!isAtTopEdge(focused)) {
                         if (!candidateInside) return focused
-                    } else if (!candidateInside && !allowFocusOutTop) {
+                    } else if (!candidateInside && (!allowFocusOutTop || isRepeatingKey)) {
                         return focused
                     }
                 }
@@ -124,7 +129,7 @@ class TvSafeRecyclerView @JvmOverloads constructor(
     }
 
     private fun isAtTopEdge(focused: View): Boolean {
-        val child = findContainingItemView(focused) ?: return true
+        val child = findContainingItemView(focused) ?: return false
         val pos = getChildAdapterPosition(child)
         if (pos == NO_POSITION) return false
         return when (val lm = layoutManager) {
@@ -137,7 +142,7 @@ class TvSafeRecyclerView @JvmOverloads constructor(
     private fun isAtBottomEdge(focused: View): Boolean {
         val total = adapter?.itemCount ?: 0
         if (total <= 0) return true
-        val child = findContainingItemView(focused) ?: return true
+        val child = findContainingItemView(focused) ?: return false
         val pos = getChildAdapterPosition(child)
         if (pos == NO_POSITION) return false
         return when (val lm = layoutManager) {
@@ -151,9 +156,9 @@ class TvSafeRecyclerView @JvmOverloads constructor(
     }
 
     private fun isAtLeftEdge(focused: View): Boolean {
-        val child = findContainingItemView(focused) ?: return true
+        val child = findContainingItemView(focused) ?: return false
         val pos = getChildAdapterPosition(child)
-        if (pos == NO_POSITION) return true
+        if (pos == NO_POSITION) return false
         return when (val lm = layoutManager) {
             is GridLayoutManager -> (pos % lm.spanCount) == 0
             is LinearLayoutManager -> if (lm.orientation == HORIZONTAL) pos == 0 else true

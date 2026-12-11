@@ -7,17 +7,16 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.LinearLayout
+import androidx.recyclerview.widget.RecyclerView
+import java.lang.ref.WeakReference
 
 /**
  * TV-safe horizontal root layout coordinating the left navigation rail (`railContainer`)
  * and right content pane (`contentContainer`).
  *
- * Keeps `railContainer` strictly non-focusable (`isFocusable = false` + `FOCUS_BLOCK_DESCENDANTS`)
- * while the user is browsing `contentContainer`, making it impossible for fast-hold DPAD_DOWN,
- * pagination updates, Settings ScrollView edges, or ViewHolder detachment to leak focus into the sidebar.
- *
- * The sidebar is unlocked ONLY on explicit DPAD_LEFT from the left edge of `contentContainer`
- * or when `focusSidebar()` is called (e.g. via KEYCODE_BACK).
+ * - Keeps `railContainer` strictly non-focusable while browsing `contentContainer`
+ * - Tracks the active `RecyclerView` & adapter position so transient null-focus recovery
+ *   restores focus right inside the list instead of jumping up to the top header bar
  */
 class TvRootLayout @JvmOverloads constructor(
     context: Context,
@@ -45,6 +44,8 @@ class TvRootLayout @JvmOverloads constructor(
 
     private var sidebarLocked: Boolean = false
     private var lastReportedExpanded: Boolean? = null
+    private var lastFocusedRecyclerRef: WeakReference<RecyclerView>? = null
+    private var lastFocusedAdapterPos: Int = RecyclerView.NO_POSITION
 
     private fun notifyExpandedState(expanded: Boolean) {
         if (lastReportedExpanded != expanded) {
@@ -96,7 +97,6 @@ class TvRootLayout @JvmOverloads constructor(
         val fallback = FocusFinder.getInstance().findNextFocus(content, null, View.FOCUS_DOWN)
         if (fallback != null && fallback.requestFocus()) return true
         if (content.requestFocus()) return true
-        // No focusable child exists yet in content -> keep sidebar accessible
         unlockSidebar()
         return false
     }
@@ -121,13 +121,52 @@ class TvRootLayout @JvmOverloads constructor(
         return false
     }
 
+    private fun rememberRecyclerFocus(focused: View) {
+        var cur: View? = focused
+        val content = contentContainer
+        while (cur != null && cur !== content) {
+            if (cur is RecyclerView) {
+                lastFocusedRecyclerRef = WeakReference(cur)
+                val itemView = cur.findContainingItemView(focused)
+                val pos = if (itemView != null) cur.getChildAdapterPosition(itemView) else RecyclerView.NO_POSITION
+                if (pos != RecyclerView.NO_POSITION) {
+                    lastFocusedAdapterPos = pos
+                }
+                return
+            }
+            cur = cur.parent as? View
+        }
+    }
+
+    private fun recoverLastRecyclerFocus(): Boolean {
+        val rv = lastFocusedRecyclerRef?.get() ?: return false
+        if (!rv.isAttachedToWindow || !rv.isShown || !isInContent(rv)) return false
+        val count = rv.adapter?.itemCount ?: 0
+        if (count <= 0) return false
+
+        if (lastFocusedAdapterPos != RecyclerView.NO_POSITION) {
+            val clamped = lastFocusedAdapterPos.coerceIn(0, count - 1)
+            val vh = rv.findViewHolderForAdapterPosition(clamped)
+            if (vh != null && vh.itemView.isShown && vh.itemView.requestFocus()) {
+                return true
+            }
+        }
+        for (i in 0 until rv.childCount) {
+            val child = rv.getChildAt(i)
+            if (child != null && child.isShown && child.requestFocus()) {
+                return true
+            }
+        }
+        return false
+    }
+
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        // Recover focus inside contentContainer if a fast scroll / list refresh temporarily detached focus
         if (sidebarLocked && event.action == KeyEvent.ACTION_DOWN && findFocus() == null) {
             when (event.keyCode) {
                 KeyEvent.KEYCODE_DPAD_DOWN,
                 KeyEvent.KEYCODE_DPAD_UP,
                 KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                    if (recoverLastRecyclerFocus()) return true
                     if (focusContent()) return true
                 }
                 KeyEvent.KEYCODE_DPAD_LEFT -> {
@@ -140,8 +179,9 @@ class TvRootLayout @JvmOverloads constructor(
 
     override fun requestChildFocus(child: View?, focused: View?) {
         super.requestChildFocus(child, focused)
-        if (isInContent(focused)) {
+        if (focused != null && isInContent(focused)) {
             lockSidebar()
+            rememberRecyclerFocus(focused)
         } else if (focused != null && focused !== railContainer && isInRail(focused) && !sidebarLocked) {
             notifyExpandedState(true)
         }
@@ -150,8 +190,13 @@ class TvRootLayout @JvmOverloads constructor(
     override fun focusSearch(focused: View?, direction: Int): View? {
         if (focused == null) {
             return if (sidebarLocked) {
-                resolveContentEntryTarget?.invoke()?.takeIf { it.isShown && it.isFocusable }
-                    ?: contentContainer?.let { FocusFinder.getInstance().findNextFocus(it, null, View.FOCUS_DOWN) }
+                val rv = lastFocusedRecyclerRef?.get()
+                if (rv != null && rv.isAttachedToWindow && rv.isShown && isInContent(rv) && rv.childCount > 0) {
+                    rv.getChildAt(0)
+                } else {
+                    resolveContentEntryTarget?.invoke()?.takeIf { it.isShown && it.isFocusable }
+                        ?: contentContainer?.let { FocusFinder.getInstance().findNextFocus(it, null, View.FOCUS_DOWN) }
+                }
             } else {
                 super.focusSearch(null, direction)
             }
@@ -196,7 +241,6 @@ class TvRootLayout @JvmOverloads constructor(
                     if (insideLeft != null && insideLeft !== focused && !isInRail(insideLeft)) {
                         insideLeft
                     } else {
-                        // True left edge of content -> unlock sidebar and return active rail item
                         unlockAndGetSidebarTarget() ?: focused
                     }
                 }

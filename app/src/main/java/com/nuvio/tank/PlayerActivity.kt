@@ -25,6 +25,12 @@ import coil.Coil
 import coil.load
 import androidx.annotation.OptIn
 import androidx.appcompat.app.AppCompatActivity
+import android.app.ActivityManager
+import android.text.Layout
+import androidx.media3.common.text.Cue
+import androidx.media3.common.text.CueGroup
+import androidx.media3.exoplayer.upstream.DefaultAllocator
+import androidx.media3.ui.SubtitleView
 import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
@@ -77,6 +83,7 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
     private val scope = MainScope()
     private var player: ExoPlayer? = null
     private lateinit var playerView: PlayerView
+    private lateinit var subtitleOverlayView: SubtitleView
     private var mediaSourceFactory: DefaultMediaSourceFactory? = null
     private var bandwidthMeter: DefaultBandwidthMeter? = null
     @Volatile
@@ -189,6 +196,9 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
     private var imdbIdOverride = ""
 
     private var failoverAttempts = 0
+    private var bufferingStallSec = 0
+    private var lastBufferingPosMs = -1L
+    private var stallReconnectCount = 0
     private var forcedHlsRetry = false
     private var severeDropWindows = 0
     private var userManuallyPickedAudio = false
@@ -211,7 +221,11 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         // Reclaim poster memory cache (& Live TV cache for VOD/YT) before ExoPlayer allocates its buffer pool on 1 GB RAM
-        runCatching { Coil.imageLoader(this).memoryCache?.clear() }
+        val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        val mi = ActivityManager.MemoryInfo().also { am?.getMemoryInfo(it) }
+        if (mi.availMem < 220L * 1024L * 1024L) {
+            runCatching { Coil.imageLoader(this).memoryCache?.clear() }
+        }
         val launchingLive = intent.getBooleanExtra("isLiveTv", false) ||
             intent.getStringExtra("type") == "live"
         if (!launchingLive) {
@@ -454,9 +468,19 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
         }
-        applySubtitleStyle()
+        playerView.subtitleView?.visibility = View.GONE
         applyAspectMode()
         root.addView(playerView)
+
+        subtitleOverlayView = SubtitleView(this).apply {
+            isFocusable = false
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        applySubtitleStyle()
+        root.addView(subtitleOverlayView)
 
         // Full-screen YouTube Thumbnail Backdrop shown while stream resolves/buffers
         ytLoadingOverlay = FrameLayout(this).apply {
@@ -1039,6 +1063,10 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
         val url = stream.url ?: stream.externalUrl ?: return
         currentStreamIdx = index
         forcedHlsRetry = forceHlsMime
+        bufferingStallSec = 0
+        lastBufferingPosMs = -1L
+        stallReconnectCount = 0
+        subtitleOverlayView.setCues(emptyList())
         severeDropWindows = 0
         userManuallyPickedAudio = false
         lastAudioTrackSignature = ""
@@ -1073,10 +1101,18 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
             }
             if (stream.headers.isNotEmpty()) setDefaultRequestProperties(stream.headers)
         }
-        val httpFactory = if (isYouTubeStream) {
-            ChunkedYouTubeDataSource.Factory(okHttpFactory)
-        } else {
-            okHttpFactory
+        val httpFactory = when {
+            isYouTubeStream -> ChunkedYouTubeDataSource.Factory(
+                okHttpFactory,
+                chunkSizeBytes = ChunkedYouTubeDataSource.DEFAULT_CHUNK_SIZE_BYTES,
+                chunkAllVodHttp = false
+            )
+            !isLiveTv -> ChunkedYouTubeDataSource.Factory(
+                okHttpFactory,
+                chunkSizeBytes = ChunkedYouTubeDataSource.VOD_CHUNK_SIZE_BYTES,
+                chunkAllVodHttp = true
+            )
+            else -> okHttpFactory
         }
         val dataSourceFactory = DefaultDataSource.Factory(this, httpFactory)
 
@@ -1141,18 +1177,29 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
         // Stable buffer profiles tuned for 1 GB RAM / API 22 without rebuffer-oscillation loops:
         // - Live TV: 12s..25s buffer (16 MB cap, 2.5s start / 4.5s rebuffer) absorbs IPTV HLS/TS jitter
         // - VOD/YouTube: 20s..45s buffer (24 MB cap, 2.5s start / 5.0s rebuffer, 3s back-buffer)
+        val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        val mi = ActivityManager.MemoryInfo().also { am?.getMemoryInfo(it) }
+        val availMb = mi.availMem / (1024L * 1024L)
+        val maxHeapMb = Runtime.getRuntime().maxMemory() / (1024L * 1024L)
+        val vodBufferBytes = when {
+            availMb >= 220L && maxHeapMb >= 192L -> 48 * 1024 * 1024
+            availMb >= 160L && maxHeapMb >= 128L -> 36 * 1024 * 1024
+            else -> 28 * 1024 * 1024
+        }
         val loadControl = if (isLiveTv) {
             DefaultLoadControl.Builder()
-                .setBufferDurationsMs(12_000, 25_000, 2_500, 4_500)
-                .setTargetBufferBytes(16 * 1024 * 1024)
+                .setAllocator(DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE))
+                .setBufferDurationsMs(14_000, 30_000, 2_000, 4_000)
+                .setTargetBufferBytes(20 * 1024 * 1024)
                 .setBackBuffer(0, false)
                 .setPrioritizeTimeOverSizeThresholds(false)
                 .build()
         } else {
             DefaultLoadControl.Builder()
-                .setBufferDurationsMs(20_000, 45_000, 2_500, 5_000)
-                .setTargetBufferBytes(24 * 1024 * 1024)
-                .setBackBuffer(3_000, false)
+                .setAllocator(DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE))
+                .setBufferDurationsMs(30_000, 60_000, 2_000, 3_500)
+                .setTargetBufferBytes(vodBufferBytes)
+                .setBackBuffer(4_000, false)
                 .setPrioritizeTimeOverSizeThresholds(false)
                 .build()
         }
@@ -1256,6 +1303,25 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
                 if (showStats) updateStatsOverlay()
             }
 
+            override fun onCues(cueGroup: CueGroup) {
+                val normalized = cueGroup.cues.map { cue ->
+                    if (cue.bitmap != null) {
+                        cue
+                    } else {
+                        cue.buildUpon()
+                            .setTextAlignment(Layout.Alignment.ALIGN_CENTER)
+                            .setMultiRowAlignment(Layout.Alignment.ALIGN_CENTER)
+                            .setPosition(Cue.DIMEN_UNSET)
+                            .setPositionAnchor(Cue.TYPE_UNSET)
+                            .setSize(Cue.DIMEN_UNSET)
+                            .setLine(Cue.DIMEN_UNSET, Cue.TYPE_UNSET)
+                            .setLineAnchor(Cue.TYPE_UNSET)
+                            .build()
+                    }
+                }
+                subtitleOverlayView.setCues(normalized)
+            }
+
             override fun onPlayerError(error: PlaybackException) {
                 val isParseError = error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ||
                     error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED
@@ -1302,6 +1368,9 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
             override fun onPlaybackStateChanged(state: Int) {
                 if (state == Player.STATE_READY) {
                     failoverAttempts = 0
+                    bufferingStallSec = 0
+                    lastBufferingPosMs = -1L
+                    stallReconnectCount = 0
                     applySoftwareVolume()
                     if (!savedLastStreamForCurrent && !isLiveTv && contentType != "youtube") {
                         savedLastStreamForCurrent = true
@@ -1820,9 +1889,9 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
         } else {
             if (s.subtitleBold) Typeface.DEFAULT_BOLD else Typeface.SANS_SERIF
         }
-        val bottomFrac = (s.subtitleBottomPercent.coerceIn(2, 30)) / 100f
+        val bottomFrac = (s.subtitleBottomPercent.coerceIn(0, 30)) / 100f
 
-        playerView.subtitleView?.apply {
+        subtitleOverlayView.apply {
             setApplyEmbeddedStyles(false)
             setApplyEmbeddedFontSizes(false)
             setStyle(
@@ -1873,6 +1942,7 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
                 delay(1000L)
                 evaluateSkipSegments()
                 evaluateSleepTimer()
+                evaluateBufferingStall()
                 refreshRemoteStateSnapshot()
             }
         }
@@ -1938,6 +2008,58 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
     private fun evaluateSleepTimer() {
         if (sleepDeadlineMs > 0L && System.currentTimeMillis() >= sleepDeadlineMs) {
             triggerSleepExit("Sleep timer reached — stopping playback")
+        }
+    }
+
+    private fun evaluateBufferingStall() {
+        val exo = player ?: return
+        if (!exo.playWhenReady || exo.playbackState != Player.STATE_BUFFERING) {
+            bufferingStallSec = 0
+            lastBufferingPosMs = -1L
+            return
+        }
+        val bufPos = exo.bufferedPosition
+        val advanced = lastBufferingPosMs >= 0L && (bufPos - lastBufferingPosMs) >= 500L
+        if (advanced) {
+            bufferingStallSec = 0
+            lastBufferingPosMs = bufPos
+            return
+        }
+        if (lastBufferingPosMs < 0L) lastBufferingPosMs = bufPos
+        bufferingStallSec++
+
+        val thresholdSec = if (isLiveTv) 8 else 6
+        if (bufferingStallSec < thresholdSec) return
+
+        bufferingStallSec = 0
+        lastBufferingPosMs = -1L
+
+        if (stallReconnectCount < 2) {
+            stallReconnectCount++
+            val resumeAt = if (isLiveTv) 0L else exo.currentPosition
+            UiHelpers.showQuickToast(this, "Stream stalled — reconnecting ($stallReconnectCount/2)...")
+            if (!isLiveTv && resumeAt > 0L) exo.seekTo(resumeAt)
+            exo.prepare()
+            exo.playWhenReady = true
+            return
+        }
+
+        val curSettings = TankStorage.getSettings(this)
+        val nextIdx = if (!isLiveTv) findNextCandidateStream(currentStreamIdx) else null
+        if (!isLiveTv && curSettings.autoFailover && failoverAttempts < 3 && nextIdx != null) {
+            failoverAttempts++
+            stallReconnectCount = 0
+            val pos = exo.currentPosition
+            val nextS = streams[nextIdx]
+            UiHelpers.showQuickToast(
+                this,
+                "Stream stalled — switching to ${nextS.resolution} ${nextS.codec}...",
+                long = true
+            )
+            startStream(nextIdx, pos)
+        } else {
+            stallReconnectCount = 0
+            UiHelpers.showQuickToast(this, "Stream stalled — press ☰ Menu to switch stream", long = true)
         }
     }
 
@@ -2245,17 +2367,17 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
                     applySubtitleStyle()
                     renderMenuPage(MenuPage.SUBTITLE_STYLE, preserveFocusKey = "sub_bold")
                 }
-                addBtn("sub_pos_up", "▲ Raise Subtitles (+2% → ${(s.subtitleBottomPercent + 2).coerceAtMost(30)}%)") {
-                    TankStorage.updateSettings(this) { it.copy(subtitleBottomPercent = (it.subtitleBottomPercent + 2).coerceAtMost(30)) }
+                addBtn("sub_pos_up", "▲ Raise Subtitles (+1% → ${(s.subtitleBottomPercent + 1).coerceAtMost(30)}%)") {
+                    TankStorage.updateSettings(this) { it.copy(subtitleBottomPercent = (it.subtitleBottomPercent + 1).coerceAtMost(30)) }
                     applySubtitleStyle()
                     renderMenuPage(MenuPage.SUBTITLE_STYLE, preserveFocusKey = "sub_pos_up")
                 }
-                addBtn("sub_pos_dn", "▼ Lower Subtitles (-2% → ${(s.subtitleBottomPercent - 2).coerceAtLeast(2)}%)") {
-                    TankStorage.updateSettings(this) { it.copy(subtitleBottomPercent = (it.subtitleBottomPercent - 2).coerceAtLeast(2)) }
+                addBtn("sub_pos_dn", "▼ Lower Subtitles (-1% → ${(s.subtitleBottomPercent - 1).coerceAtLeast(0)}%)") {
+                    TankStorage.updateSettings(this) { it.copy(subtitleBottomPercent = (it.subtitleBottomPercent - 1).coerceAtLeast(0)) }
                     applySubtitleStyle()
                     renderMenuPage(MenuPage.SUBTITLE_STYLE, preserveFocusKey = "sub_pos_dn")
                 }
-                listOf(4, 8, 12, 16, 22).forEach { pct ->
+                listOf(0, 2, 4, 8, 14, 20).forEach { pct ->
                     val sel = s.subtitleBottomPercent == pct
                     val key = "sub_pos_pct_$pct"
                     addBtn(key, if (sel) "✓ Position: $pct%" else "Position: $pct%", highlight = sel) {

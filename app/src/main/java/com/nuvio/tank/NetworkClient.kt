@@ -37,6 +37,8 @@ object NetworkClient {
     private var streamingClientInstance: OkHttpClient? = null
     @Volatile
     private var youtubeStreamingClientInstance: OkHttpClient? = null
+    @Volatile
+    private var imageClientInstance: OkHttpClient? = null
     private val initLock = Any()
 
     /**
@@ -60,8 +62,8 @@ object NetworkClient {
 
     /**
      * Dedicated HTTP/1.1 streaming client for Movies/TV/Anime (Debrid) & Live TV (IPTV).
-     * Uses its own Dispatcher & ConnectionPool so Coil posters, addon catalogs, and EPG
-     * downloads can never starve playback sockets.
+     * Short 12s read timeout ensures stalled CDN sockets fail fast and transparently reconnect
+     * via Range requests while 30s+ of playback buffer is still available.
      */
     val streamingHttpClient: OkHttpClient
         get() = streamingClientInstance ?: synchronized(initLock) {
@@ -80,22 +82,35 @@ object NetworkClient {
             }
         }
 
+    /**
+     * Dedicated high-concurrency poster/thumbnail HTTP client for Coil so addon catalog calls
+     * never block image loading on Home, Collections, Movies, or Series.
+     */
+    val imageHttpClient: OkHttpClient
+        get() = imageClientInstance ?: synchronized(initLock) {
+            imageClientInstance ?: buildImageClient().also {
+                imageClientInstance = it
+            }
+        }
+
     fun configure(context: Context) {
         appContext = context.applicationContext
 
         val imageLoader = ImageLoader.Builder(appContext)
-            .callFactory { httpClient }
+            .callFactory { imageHttpClient }
+            .respectCacheHeaders(false)
+            .crossfade(140)
             .bitmapConfig(Bitmap.Config.RGB_565)
             .allowRgb565(true)
             .memoryCache {
                 MemoryCache.Builder(appContext)
-                    .maxSizePercent(0.12)
+                    .maxSizePercent(0.18)
                     .build()
             }
             .diskCache {
                 DiskCache.Builder()
                     .directory(File(appContext.cacheDir, "poster_cache"))
-                    .maxSizeBytes(24L * 1024L * 1024L)
+                    .maxSizeBytes(48L * 1024L * 1024L)
                     .build()
             }
             .build()
@@ -114,8 +129,23 @@ object NetworkClient {
             clientInstance = null
             streamingClientInstance = null
             youtubeStreamingClientInstance = null
+            imageClientInstance = null
         }
         warmupAsync()
+    }
+
+    private fun buildImageClient(): OkHttpClient {
+        val dispatcher = Dispatcher().apply {
+            maxRequests = 32
+            maxRequestsPerHost = 12
+        }
+        return httpClient.newBuilder()
+            .dispatcher(dispatcher)
+            .connectionPool(ConnectionPool(8, 45, TimeUnit.SECONDS))
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
     }
 
     private fun buildStreamingClient(forceHttp11: Boolean): OkHttpClient {
@@ -125,9 +155,9 @@ object NetworkClient {
         }
         val builder = httpClient.newBuilder()
             .dispatcher(dispatcher)
-            .connectionPool(ConnectionPool(4, 30, TimeUnit.SECONDS))
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(25, TimeUnit.SECONDS)
+            .connectionPool(ConnectionPool(6, 45, TimeUnit.SECONDS))
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(12, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
         if (forceHttp11) {
             builder.protocols(listOf(Protocol.HTTP_1_1))

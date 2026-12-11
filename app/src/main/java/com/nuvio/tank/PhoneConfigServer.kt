@@ -495,6 +495,26 @@ class PhoneConfigServer(
                         statusMsg = "Signed out of YouTube"
                         onConfigChanged()
                     }
+                    "create_live_group" -> {
+                        val name = session.parameters["group_name"]?.firstOrNull().orEmpty().trim()
+                        if (name.isBlank()) {
+                            statusMsg = "Enter a name for the custom group"
+                            isError = true
+                        } else if (TankStorage.createCustomLiveGroup(context, name)) {
+                            statusMsg = "Created Live TV custom group: $name (press ☰ / hold OK on any channel on TV to add it)"
+                            onConfigChanged()
+                        } else {
+                            statusMsg = "Custom group \"$name\" already exists"
+                            isError = true
+                        }
+                    }
+                    "delete_live_group" -> {
+                        val name = session.parameters["group_name"]?.firstOrNull().orEmpty().trim()
+                        if (TankStorage.deleteCustomLiveGroup(context, name)) {
+                            statusMsg = "Deleted custom group: $name"
+                            onConfigChanged()
+                        }
+                    }
                     "upload_font" -> {
                         val tmpPath = files["font_file"]
                         val origName = session.parameters["font_file"]?.firstOrNull().orEmpty()
@@ -565,6 +585,20 @@ class PhoneConfigServer(
         val detectedEpg = LiveTvEngine.detectedM3uEpgUrls.firstOrNull().orEmpty()
         val settings = TankStorage.getSettings(context)
         val customFonts = TankStorage.listCustomFonts(context)
+        val customLiveGroups = TankStorage.getCustomLiveGroups(context)
+        val customGroupRows = customLiveGroups.joinToString("") { grp ->
+            """
+            <div class="card">
+              <div class="card-info">
+                <div class="addon-title">📁 ${escapeHtml(grp.name)}</div>
+                <div class="addon-tags">${grp.channelKeys.size} channel(s)</div>
+              </div>
+              <div class="card-action">
+                <form method="post" style="margin:0"><input type="hidden" name="action" value="delete_live_group"/><input type="hidden" name="group_name" value="${escapeHtml(grp.name)}"/><button class="danger small" type="submit">Delete</button></form>
+              </div>
+            </div>
+            """.trimIndent()
+        }
 
         val accountHtml = if (account == null) {
             """
@@ -719,7 +753,7 @@ class PhoneConfigServer(
                 <a class="tab active" href="/">⚙ Setup & Addons</a>
               </div>
               <h2>Nuvio Tank Local Dashboard</h2>
-              <div class="sub">v0.8.3 • LAN Remote, IPTV EPG, YouTube Sign-In, Kaptain Collections, Subtitle Fonts & File Backup</div>
+              <div class="sub">v0.8.4 • LAN Remote, IPTV EPG, YouTube Sign-In, Kaptain Collections, Subtitle Fonts & File Backup</div>
               ${if (statusMsg.isNotBlank()) "<div class='msg'>${escapeHtml(statusMsg)}</div>" else ""}
 
               <h3>▶ Play on TV Now (Remote Cast)</h3>
@@ -786,6 +820,15 @@ class PhoneConfigServer(
                   <div style="margin-top:8px"><button class="secondary small" type="submit">Save Custom OAuth Keys</button></div>
                 </form>
               </details>
+
+              <h3>3c. Live TV Custom Groups (${customLiveGroups.size})</h3>
+              <div class="sub" style="margin-bottom:8px">Create custom channel groups here with your phone keyboard, then press ☰ Menu / hold OK on any channel on TV to add it.</div>
+              <form method="post" style="display:flex;gap:8px;margin-bottom:10px">
+                <input type="hidden" name="action" value="create_live_group"/>
+                <input type="text" name="group_name" placeholder="New group name (e.g. UK Sports, Movies)" required/>
+                <button type="submit">Create</button>
+              </form>
+              $customGroupRows
 
               <h3>4. Custom Subtitle Fonts (.ttf / .otf — e.g. Lexend Deca)</h3>
               <form method="post" enctype="multipart/form-data" style="display:flex;gap:8px;margin-bottom:10px">
