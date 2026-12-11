@@ -1978,7 +1978,7 @@ object TankStorage {
             .put("liveFavorites", JSONArray(p.getString(KEY_LIVE_FAVS, "[]") ?: "[]"))
             .put("hiddenLiveGroups", JSONArray(encodeStringSet(getHiddenLiveGroups(context))))
             .put("hiddenLiveChannels", JSONArray(encodeStringSet(getHiddenLiveChannels(context))))
-            .put("customLiveGroups", serializeCustomLiveGroups(getCustomLiveGroups(context))) right after hiddenLiveChannels
+            .put("customLiveGroups", serializeCustomLiveGroups(getCustomLiveGroups(context)))
 
         getXtreamConfig(context)?.let { x ->
             root.put(

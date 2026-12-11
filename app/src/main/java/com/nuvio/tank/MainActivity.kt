@@ -615,12 +615,14 @@ class MainActivity : AppCompatActivity() {
             val out = mutableListOf<HomeRow>()
             for (i in 0 until arr.length()) {
                 val r = arr.optJSONObject(i) ?: continue
-                val title = r.optString("title").ifBlank { continue }
+                val title = r.optString("title")
+                if (title.isBlank()) continue
                 val itemsArr = r.optJSONArray("items") ?: continue
                 val cards = mutableListOf<RowCard>()
                 for (j in 0 until itemsArr.length()) {
                     val m = itemsArr.optJSONObject(j) ?: continue
-                    val id = m.optString("id").ifBlank { continue }
+                    val id = m.optString("id")
+                    if (id.isBlank()) continue
                     cards.add(
                         RowCard(
                             MetaItem(
@@ -1860,6 +1862,7 @@ class MainActivity : AppCompatActivity() {
         filterGoBtn.nextFocusDownId = recycler.id
         refreshBtn.nextFocusDownId = groupBtn.id
         setupBtn.nextFocusDownId = groupBtn.id
+        currentSectionEntryTarget = { if (chAdapter.itemCount > 0) recycler else groupBtn }
 
         val listRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1948,6 +1951,34 @@ class MainActivity : AppCompatActivity() {
                     activeGroup == "All Channels" -> allChannels
                     else -> allChannels.filter { it.group == activeGroup }
                 }
+                activeGroup == "All Channels" -> allChannels
+                    else -> allChannels.filter { it.group == activeGroup }
+                }
+
+                val searched = if (q.isBlank()) baseList else baseList.filter {
+                    it.name.contains(q, ignoreCase = true) || it.group.contains(q, ignoreCase = true)
+                }
+
+                filteredChannels = when (sortMode) {
+                    "name_asc" -> searched.sortedBy { it.name.lowercase() }
+                    "name_desc" -> searched.sortedByDescending { it.name.lowercase() }
+                    "fav_first" -> searched.sortedWith(
+                        compareByDescending<LiveChannel> { it.channelKey in favs }.thenBy { it.name.lowercase() }
+                    )
+                    "group_asc" -> searched.sortedWith(
+                        compareBy<LiveChannel> { it.group.lowercase() }.thenBy { it.name.lowercase() }
+                    )
+                    else -> searched
+                }
+
+                displayedCount = 120.coerceAtMost(filteredChannels.size)
+                groupBtn.text = "Group: ${activeGroup.take(22)} ▾"
+                sortBtn.text = "Sort: ${sortShortLabel(sortMode)} ▾"
+                chAdapter.submit(filteredChannels.take(displayedCount), favs)
+                recycler.scrollToPosition(0)
+                updateScrubberPos(0)
+                statusTv.text = "${filteredChannels.size} of ${allChannels.size} channels$hiddenTag$epgStatusSuffix  •  ⏪/⏩ ±25  •  ▶ Jump Rail  •  ☰ Options"
+            }
 
             refreshLiveListFn = { applyFilters() }
 
@@ -2010,6 +2041,7 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                 }
+            }
 
             fun openBatchHideGroupsDialog() {
                 val allRawGroups = rawLoadedChannels.map { it.group }.distinct().sorted()
