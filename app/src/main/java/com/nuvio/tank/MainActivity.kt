@@ -1951,9 +1951,6 @@ class MainActivity : AppCompatActivity() {
                     activeGroup == "All Channels" -> allChannels
                     else -> allChannels.filter { it.group == activeGroup }
                 }
-                activeGroup == "All Channels" -> allChannels
-                    else -> allChannels.filter { it.group == activeGroup }
-                }
 
                 val searched = if (q.isBlank()) baseList else baseList.filter {
                     it.name.contains(q, ignoreCase = true) || it.group.contains(q, ignoreCase = true)
