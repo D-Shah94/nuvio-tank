@@ -160,7 +160,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(UiHelpers.dp(context, 8), 0, 0, UiHelpers.dp(context, 2))
         }
         clockProfileTv = TextView(this).apply {
-            text = "v0.8.4"
+            text = "v0.8.5"
             setTextColor(ThemeColors.TEXT_SECONDARY)
             textSize = 10.5f
             maxLines = 1
@@ -315,9 +315,15 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        startClockLoop()
+    }
+
     override fun onStop() {
         super.onStop()
-        // Stop background catalog / EPG / Calendar fetches when PlayerActivity or DetailActivity opens
+        // Stop background clock & catalog / EPG / Calendar fetches when PlayerActivity or DetailActivity opens
+        clockJob?.cancel()
         loadJob?.cancel()
         YouTubeStreamPrefetcher.cancelPendingFocus()
     }
@@ -398,7 +404,7 @@ class MainActivity : AppCompatActivity() {
         val time = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
         val acc = TankStorage.getAccountSession(this)
         val profName = acc?.profiles?.firstOrNull { it.profileIndex == acc.activeProfileIndex }?.name
-        clockProfileTv.text = if (!profName.isNullOrBlank()) "$time  •  $profName" else "$time  •  v0.8.4"
+        clockProfileTv.text = if (!profName.isNullOrBlank()) "$time  •  $profName" else "$time  •  v0.8.5"
     }
 
     private fun applyRailExpandedState(expanded: Boolean) {
@@ -3210,7 +3216,7 @@ class MainActivity : AppCompatActivity() {
             col,
             "Appearance, Network & System",
             "Accent color (${ThemeColors.accentLabel(s.accentColor)}), Sidebar (${if (s.autoCollapseSidebar) "Icons" else "Full"}), DoH (${s.dohProvider})",
-            { "v0.8.4  ▸" }
+            { "v0.8.5  ▸" }
         ) { _, _ -> openSettingsPage(SettingsPage.SYSTEM) }
 
         val targetFocus = hubRows[lastSettingsHubFocusPage] ?: hubRows.values.firstOrNull()
@@ -4613,7 +4619,7 @@ class MainActivity : AppCompatActivity() {
         val totalMb = mi.totalMem / (1024 * 1024)
 
         col.addView(TextView(this).apply {
-            text = "Device: ${Build.MODEL} • Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) • RAM: ${availMb}MB free / ${totalMb}MB total • Nuvio Tank v0.8.4"
+            text = "Device: ${Build.MODEL} • Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) • RAM: ${availMb}MB free / ${totalMb}MB total • Nuvio Tank v0.8.5"
             setTextColor(ThemeColors.TEXT_SECONDARY)
             textSize = 11f
             setPadding(UiHelpers.dp(context, 4), UiHelpers.dp(context, 14), 0, 0)

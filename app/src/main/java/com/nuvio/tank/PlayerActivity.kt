@@ -8,6 +8,7 @@ import android.media.audiofx.Equalizer
 import android.media.audiofx.LoudnessEnhancer
 import android.net.Uri
 import android.os.Bundle
+import android.os.SystemClock
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
@@ -199,6 +200,11 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
     private var bufferingStallSec = 0
     private var lastBufferingPosMs = -1L
     private var stallReconnectCount = 0
+    @Volatile
+    private var streamBytesReceived = 0L
+    private var lastCheckedStreamBytes = 0L
+    private var hasRenderedFirstFrame = false
+    private var lastSeekAtMs = 0L
     private var forcedHlsRetry = false
     private var severeDropWindows = 0
     private var userManuallyPickedAudio = false
@@ -223,8 +229,20 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
         // Reclaim poster memory cache (& Live TV cache for VOD/YT) before ExoPlayer allocates its buffer pool on 1 GB RAM
         val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         val mi = ActivityManager.MemoryInfo().also { am?.getMemoryInfo(it) }
-        if (mi.availMem < 220L * 1024L * 1024L) {
-            runCatching { Coil.imageLoader(this).memoryCache?.clear() }
+        // Always reclaim UI bitmap RAM & idle browsing sockets before ExoPlayer allocates its buffer on 1 GB RAM
+        // (Coil's 48 MB flash disk cache stays intact so Home reloads posters locally in milliseconds on exit)
+        runCatching { Coil.imageLoader(this).memoryCache?.clear() }
+        NetworkClient.evictNonStreamingPools()
+
+        val launchingLive = intent.getBooleanExtra("isLiveTv", false) ||
+            intent.getStringExtra("type") == "live"
+        val launchingYt = intent.getStringExtra("type") == "youtube" ||
+            !intent.getStringExtra("pendingYoutubeVideoId").isNullOrBlank()
+        if (!launchingLive) {
+            LiveTvEngine.clearCache()
+        }
+        if (!launchingYt) {
+            YouTubeStreamPrefetcher.clear()
         }
         val launchingLive = intent.getBooleanExtra("isLiveTv", false) ||
             intent.getStringExtra("type") == "live"
@@ -993,8 +1011,9 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
     ) : AudioSink by delegate {
         override fun getCurrentPositionUs(sourceEnded: Boolean): Long {
             val pos = delegate.getCurrentPositionUs(sourceEnded)
-            return if (pos == AudioSink.CURRENT_POSITION_NOT_SET) pos
-            else (pos + offsetUsProvider()).coerceAtLeast(0L)
+            if (pos == AudioSink.CURRENT_POSITION_NOT_SET) return pos
+            val offsetUs = offsetUsProvider()
+            return if (offsetUs == 0L) pos else (pos + offsetUs).coerceAtLeast(0L)
         }
     }
 
@@ -1066,6 +1085,10 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
         bufferingStallSec = 0
         lastBufferingPosMs = -1L
         stallReconnectCount = 0
+        streamBytesReceived = 0L
+        lastCheckedStreamBytes = 0L
+        hasRenderedFirstFrame = false
+        lastSeekAtMs = SystemClock.elapsedRealtime()
         subtitleOverlayView.setCues(emptyList())
         severeDropWindows = 0
         userManuallyPickedAudio = false
@@ -1101,18 +1124,22 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
             }
             if (stream.headers.isNotEmpty()) setDefaultRequestProperties(stream.headers)
         }
+
+        val byteTracker: (Int) -> Unit = { n -> streamBytesReceived += n }
         val httpFactory = when {
             isYouTubeStream -> ChunkedYouTubeDataSource.Factory(
                 okHttpFactory,
                 chunkSizeBytes = ChunkedYouTubeDataSource.DEFAULT_CHUNK_SIZE_BYTES,
-                chunkAllVodHttp = false
+                onBytesRead = byteTracker
             )
-            !isLiveTv -> ChunkedYouTubeDataSource.Factory(
+            !isLiveTv -> ResumableVodDataSource.Factory(
                 okHttpFactory,
-                chunkSizeBytes = ChunkedYouTubeDataSource.VOD_CHUNK_SIZE_BYTES,
-                chunkAllVodHttp = true
+                onBytesRead = byteTracker
             )
-            else -> okHttpFactory
+            else -> ByteCountingDataSource.Factory(
+                okHttpFactory,
+                onBytesRead = byteTracker
+            )
         }
         val dataSourceFactory = DefaultDataSource.Factory(this, httpFactory)
 
@@ -1174,32 +1201,25 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
             parameters = builder.build()
         }
 
-        // Stable buffer profiles tuned for 1 GB RAM / API 22 without rebuffer-oscillation loops:
-        // - Live TV: 12s..25s buffer (16 MB cap, 2.5s start / 4.5s rebuffer) absorbs IPTV HLS/TS jitter
-        // - VOD/YouTube: 20s..45s buffer (24 MB cap, 2.5s start / 5.0s rebuffer, 3s back-buffer)
-        val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-        val mi = ActivityManager.MemoryInfo().also { am?.getMemoryInfo(it) }
-        val availMb = mi.availMem / (1024L * 1024L)
+        // Right-sized 1 GB RAM buffer profiles with backBuffer = 0 so 100% of allocated buffer is AHEAD of playhead:
+        // - Live TV: 12s..25s (16 MB cap, 2.0s start / 4.5s after-rebuffer)
+        // - VOD / YouTube: 25s..50s (32 MB cap when largeHeap >= 160 MB else 24 MB, 2.0s start / 5.0s after-rebuffer)
         val maxHeapMb = Runtime.getRuntime().maxMemory() / (1024L * 1024L)
-        val vodBufferBytes = when {
-            availMb >= 220L && maxHeapMb >= 192L -> 48 * 1024 * 1024
-            availMb >= 160L && maxHeapMb >= 128L -> 36 * 1024 * 1024
-            else -> 28 * 1024 * 1024
-        }
+        val vodBufferBytes = if (maxHeapMb >= 160L) 32 * 1024 * 1024 else 24 * 1024 * 1024
         val loadControl = if (isLiveTv) {
             DefaultLoadControl.Builder()
                 .setAllocator(DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE))
-                .setBufferDurationsMs(14_000, 30_000, 2_000, 4_000)
-                .setTargetBufferBytes(20 * 1024 * 1024)
+                .setBufferDurationsMs(12_000, 25_000, 2_000, 4_500)
+                .setTargetBufferBytes(16 * 1024 * 1024)
                 .setBackBuffer(0, false)
                 .setPrioritizeTimeOverSizeThresholds(false)
                 .build()
         } else {
             DefaultLoadControl.Builder()
                 .setAllocator(DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE))
-                .setBufferDurationsMs(30_000, 60_000, 2_000, 3_500)
+                .setBufferDurationsMs(25_000, 50_000, 2_000, 5_000)
                 .setTargetBufferBytes(vodBufferBytes)
-                .setBackBuffer(4_000, false)
+                .setBackBuffer(0, false)
                 .setPrioritizeTimeOverSizeThresholds(false)
                 .build()
         }
@@ -1282,6 +1302,7 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
 
         exo.addListener(object : Player.Listener {
             override fun onRenderedFirstFrame() {
+                hasRenderedFirstFrame = true
                 ytLoadingOverlay.visibility = View.GONE
             }
 
@@ -1304,6 +1325,10 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
             }
 
             override fun onCues(cueGroup: CueGroup) {
+                if (cueGroup.cues.isEmpty()) {
+                    subtitleOverlayView.setCues(emptyList())
+                    return
+                }
                 val normalized = cueGroup.cues.map { cue ->
                     if (cue.bitmap != null) {
                         cue
@@ -2013,14 +2038,24 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
 
     private fun evaluateBufferingStall() {
         val exo = player ?: return
-        if (!exo.playWhenReady || exo.playbackState != Player.STATE_BUFFERING) {
+        val curBytes = streamBytesReceived
+        val bytesFlowing = curBytes > lastCheckedStreamBytes
+        lastCheckedStreamBytes = curBytes
+
+        if (!exo.playWhenReady || exo.playbackState != Player.STATE_BUFFERING || !hasRenderedFirstFrame) {
             bufferingStallSec = 0
             lastBufferingPosMs = -1L
             return
         }
+        // Grace period after a user seek so ExoPlayer can finish seeking & filling buffer undisturbed
+        if (SystemClock.elapsedRealtime() - lastSeekAtMs < 8_000L) {
+            bufferingStallSec = 0
+            lastBufferingPosMs = exo.bufferedPosition
+            return
+        }
         val bufPos = exo.bufferedPosition
         val advanced = lastBufferingPosMs >= 0L && (bufPos - lastBufferingPosMs) >= 500L
-        if (advanced) {
+        if (bytesFlowing || advanced) {
             bufferingStallSec = 0
             lastBufferingPosMs = bufPos
             return
@@ -2028,7 +2063,7 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
         if (lastBufferingPosMs < 0L) lastBufferingPosMs = bufPos
         bufferingStallSec++
 
-        val thresholdSec = if (isLiveTv) 8 else 6
+        val thresholdSec = if (isLiveTv) 10 else 12
         if (bufferingStallSec < thresholdSec) return
 
         bufferingStallSec = 0
@@ -2037,6 +2072,7 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
         if (stallReconnectCount < 2) {
             stallReconnectCount++
             val resumeAt = if (isLiveTv) 0L else exo.currentPosition
+            lastSeekAtMs = SystemClock.elapsedRealtime()
             UiHelpers.showQuickToast(this, "Stream stalled — reconnecting ($stallReconnectCount/2)...")
             if (!isLiveTv && resumeAt > 0L) exo.seekTo(resumeAt)
             exo.prepare()

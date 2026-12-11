@@ -34,8 +34,8 @@ android {
         applicationId = "com.nuvio.tank"
         minSdk = 21          // Fire OS 5.2.9.5 = Android 5.1 (API 22)
         targetSdk = 34
-        versionCode = 13
-        versionName = "0.8.4"
+        versionCode = 14
+        versionName = "0.8.5"
         multiDexEnabled = true
 
         val ytClientId = (System.getenv("YT_OAUTH_CLIENT_ID") ?: "").replace("\"", "\\\"")
