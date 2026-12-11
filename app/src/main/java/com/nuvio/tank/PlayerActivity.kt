@@ -244,11 +244,6 @@ class PlayerActivity : AppCompatActivity(), PlayerRemoteBus.PlayerController {
         if (!launchingYt) {
             YouTubeStreamPrefetcher.clear()
         }
-        val launchingLive = intent.getBooleanExtra("isLiveTv", false) ||
-            intent.getStringExtra("type") == "live"
-        if (!launchingLive) {
-            LiveTvEngine.clearCache()
-        }
 
         val initSettings = TankStorage.getSettings(this)
         appVolumePercent = initSettings.appVolumePercent.coerceIn(0, 200)
